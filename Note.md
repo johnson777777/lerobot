@@ -1,3 +1,5 @@
+# Contest day (Thor setup -> contest demo, commands in order): examples/lekiwi/controller/docs/CONTEST_DAY.md
+
 RPi:
 <!-- python -m lerobot.robots.lekiwi.lekiwi_host --robot.id=rll_lekiwi --host.connection_time_s=3600   --robot.cameras='{"front": {"type": "opencv", "index_or_path": "/dev/video0", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}, "wrist": {"type": "opencv", "index_or_path": "/dev/video2", "width": 480, "height": 640, "fps": 30, "fourcc": "MJPG", "rotation": 90}}' -->
 python -m lerobot.robots.lekiwi.lekiwi_host --robot.id=rll_lekiwi --host.connection_time_s=3600   --robot.cameras='{"front": {"type": "opencv", "index_or_path": "/dev/video0", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}, "wrist": {"type": "opencv", "index_or_path": "/dev/video2", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}}'
@@ -36,6 +38,12 @@ lerobot-rollout --strategy.type=base --policy.path=jjjff/groot_paraflex --policy
 # stutters every ~0.5 s: add --inference.type=rtc
 # π₀.₅ (no --rename_map; saved in bfloat16, PaliGemma tokenizer needs the HF login; first run downloads ~8.8 GB)
 lerobot-rollout --strategy.type=base --policy.path=jjjff/pi05_paraflex --inference.type=rtc --robot.type=lekiwi_client --robot.remote_ip=192.168.0.17 --robot.id=rll_lekiwi --robot.cameras='{"front": {"type": "opencv", "index_or_path": "/dev/video0", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}, "wrist": {"type": "opencv", "index_or_path": "/dev/video2", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}}' --task="Grab the screw" --duration=30 --display_data=true
+# Maxwell-HSU SmolVLA (expert-only, 40k steps), trained on jjjff/lekiwi-all: -real = real data, -simreal = real + sim; checkpoints every 2500 steps, no files at the repo root,
+# so --policy.path points at a downloaded checkpoint dir (download: hf download Maxwell-HSU/lekiwi-final-smolvla-<real|simreal>)
+# --task one of: "Grab the screw" "Pick up the tool" "Grasp the marker" "Place the screw in the green box" "Place the tool in the blue box" "Place the marker in the white bin"
+lerobot-rollout --strategy.type=base --policy.path=$(ls -d ~/.cache/huggingface/hub/models--Maxwell-HSU--lekiwi-final-smolvla-real/snapshots/*/checkpoint-030000) --inference.type=rtc --rename_map='{"observation.images.front": "observation.images.camera1", "observation.images.wrist": "observation.images.camera2"}' --robot.type=lekiwi_client --robot.remote_ip=192.168.0.17 --robot.id=rll_lekiwi --robot.cameras='{"front": {"type": "opencv", "index_or_path": "/dev/video0", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}, "wrist": {"type": "opencv", "index_or_path": "/dev/video2", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}}' --task="Grab the screw" --duration=30 --display_data=true
+lerobot-rollout --strategy.type=base --policy.path=$(ls -d ~/.cache/huggingface/hub/models--Maxwell-HSU--lekiwi-final-smolvla-simreal/snapshots/*/checkpoint-035000) --inference.type=rtc --rename_map='{"observation.images.front": "observation.images.camera1", "observation.images.wrist": "observation.images.camera2"}' --robot.type=lekiwi_client --robot.remote_ip=192.168.0.17 --robot.id=rll_lekiwi --robot.cameras='{"front": {"type": "opencv", "index_or_path": "/dev/video0", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}, "wrist": {"type": "opencv", "index_or_path": "/dev/video2", "width": 640, "height": 480, "fps": 30, "fourcc": "MJPG", "rotation": 0}}' --task="Grab the screw" --duration=30 --display_data=true
+# other checkpoint: checkpoint-002500 ... checkpoint-040000 (every 2500)
 
 # Data-viz
 To use it:

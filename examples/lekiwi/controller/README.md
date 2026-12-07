@@ -11,7 +11,7 @@ carries it to its container, runs the VLA place, and returns to the centre. Same
 | `scripted_centre` / `scripted_direct` | Full run: arm home -> VLA pick -> arm carry -> container -> VLA place, with retries. `centre`: back to the centre after every subtask; `direct`: straight on. |
 | `cap_sort` (controller `cap`) | Code-as-policy: a language model writes one short program per turn with `move_forward`, `rotate`, `detect_obs`, `inference_vla` (6 exact sentences, guarded) and memory. `docs/CAP.md`. Milestone 1: scripted model, oracle detector in dummy / paraflex. |
 
-Docs: `docs/HIGH_LEVEL_CONTROLLER.md` (requirements, route, stop rule), `docs/CAP.md` (code-as-policy), `docs/SAFETY.md`,
+Docs: **`docs/CONTEST_DAY.md` (Thor setup to the contest demo, step by step)**, `docs/HIGH_LEVEL_CONTROLLER.md` (requirements, route, stop rule), `docs/CAP.md` (code-as-policy), `docs/SAFETY.md`,
 `docs/REAL_BACKEND.md` (LeKiwi client, motion gates), `docs/DECISIONS.md`.
 
 ## Install (conda, the lerobot env)
