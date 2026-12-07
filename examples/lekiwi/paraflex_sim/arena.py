@@ -10,6 +10,12 @@ the middle, so no obstacle avoidance is needed):
     (0.55 m in front of the object, along the wall normal) to the stop pose (APPROACH_STOP) touches no other object
     and no wall;
   - the robot starts within robot_start.half_size of the centre, any heading.
+Paired layout (`paired=True`, background.arena.pairing): each object of a group stands at its container's wall,
+pairing.offset along the wall from the container (middle to middle, either side; the corridor rule above sets the real
+minimum), and the container leaves pairing.search_room on both sides of its stand-off for the robot to drive along the
+wall (nav_object.py --strategy two_stage), the robot circle on that path touching no object and no wall. With
+pairing.own_wall each container of a group gets a wall of its own, and no small object of another group may stand in
+a container's search zone (nav_pipeline.py takes any small object there for the container's own).
 Footprints come from the exported collision geometry (assets/generated/manifest.json), in each object's own frame.
 """
 
@@ -143,10 +149,21 @@ def _circle_hits_rect(c, r, rect: np.ndarray) -> bool:
     return False
 
 
-def sample_arena_layout(sim, rng: np.random.Generator, tries: int = 500) -> dict | None:
+def pairing(cfg: dict) -> dict:
+    """background.arena.pairing: {'groups': {container: [object ids]}, 'offset': [lo, hi], 'search_room': m}, and
+    'partner': object id -> its container."""
+    p = dict(cfg["background"]["arena"].get("pairing") or {})
+    p["partner"] = {o: c for c, objs in p.get("groups", {}).items() for o in objs}
+    return p
+
+
+def sample_arena_layout(sim, rng: np.random.Generator, tries: int = 500, paired: bool = False) -> dict | None:
     """{'objects': {id: (x, y, yaw_deg)}, 'robot': (x, y, yaw_deg), 'walls': {id: (side, normal)}, 'rejects': {...}}"""
     cfg = sim.cfg
     ar = cfg["background"]["arena"]
+    pair = pairing(cfg) if paired else {"partner": {}, "groups": {}}
+    if paired and not pair["groups"]:
+        raise ValueError("paired layout: the config has no background.arena.pairing.groups")
     (cx, cy), (iw, idp) = ar.get("centre", [0.0, 0.0]), ar["inner_size"]
     gaps = ar.get("wall_gap", {"container": [0.0, 0.01], "other": [0.05, 0.12]})
     corner, min_gap = ar.get("corner_margin", 0.03), ar.get("min_gap", 0.03)
@@ -180,8 +197,17 @@ def sample_arena_layout(sim, rng: np.random.Generator, tries: int = 500) -> dict
             lo, hi = fps[oid]
             half, off = (hi - lo) / 2, (hi + lo) / 2
             kind = "container" if oid in CONTAINERS else "other"
+            partner = pair["partner"].get(oid)
+            if partner is not None and partner not in placed:
+                ok = False  # the container comes first (containers are sorted first)
+                break
+            free_walls = list(walls)
+            if oid in pair["groups"] and pair.get("own_wall"):  # one container of a group per wall
+                free_walls = [
+                    w for w in walls if w not in {placed[c][2] for c in pair["groups"] if c in placed}
+                ]
             for _ in range(60):
-                side = rng.choice(list(walls))
+                side = placed[partner][2] if partner is not None else rng.choice(free_walls)
                 n, t, d_face, length = walls[side]
                 long_x = half[0] >= half[1]
                 yaw = math.atan2(t[1], t[0]) + (0.0 if long_x else math.pi / 2)
@@ -193,9 +219,19 @@ def sample_arena_layout(sim, rng: np.random.Generator, tries: int = 500) -> dict
                 gap = rng.uniform(*gaps[kind])
                 # room at the corner for the object, and for the robot standing in front of it
                 along = min(length / 2 - ext_t - corner, length / 2 - robot_r - 0.01)
+                if (
+                    oid in pair["groups"]
+                ):  # room to drive along the wall on both sides of the container's stand-off
+                    along = min(along, length / 2 - robot_r - 0.01 - pair["search_room"])
                 if along <= 0:
                     continue
-                s = rng.uniform(-along, along)
+                if partner is not None:
+                    s_c = float((placed[partner][4] - centre) @ t)
+                    s = s_c + rng.choice((-1.0, 1.0)) * rng.uniform(*pair["offset"])
+                    if abs(s) > along:
+                        continue
+                else:
+                    s = rng.uniform(-along, along)
                 rc = centre - n * d_face + n * (gap + ext_n) + t * s  # footprint centre
                 rect = _rect(rc, yaw, half)
                 if any(_rects_overlap(rect, p[3], min_gap) for p in placed.values()):
@@ -228,6 +264,44 @@ def sample_arena_layout(sim, rng: np.random.Generator, tries: int = 500) -> dict
                 break
         if blocked:
             reject(blocked if blocked == "corridor" else "corner")
+            continue
+        # paired: the search path, along the wall at the container's stand-off, search_room to either side
+        for cont in pair["groups"]:
+            if cont not in placed:
+                continue
+            origin, yaw_d, side, _, rc, _kind = placed[cont]
+            n, t = walls[side][0], walls[side][1]
+            base = reference_point(cont, origin, yaw_d, rc) + n * TARGETS[cont]["standoff"]
+            for s in np.linspace(-pair["search_room"], pair["search_room"], 9):
+                p = base + t * s
+                if not inside_walls(p, robot_r) or any(
+                    _circle_hits_rect(p, robot_r, q[3]) for q in placed.values()
+                ):
+                    blocked = "search_path"
+                    break
+            if blocked:
+                break
+        if blocked:
+            reject(blocked)
+            continue
+        # paired: no object of another group in a container's search zone (along its wall up to the farthest pairing
+        # offset + 0.2 m, within 0.45 m of the wall), where the robot takes any small object for the container's own
+        for cont, members in pair["groups"].items():
+            if cont not in placed:
+                continue
+            n, t = walls[placed[cont][2]][0], walls[placed[cont][2]][1]
+            d_wall = walls[placed[cont][2]][2]
+            for o, q in placed.items():
+                if o == cont or o in members or o in CONTAINERS:
+                    continue
+                rel = q[4] - placed[cont][4]
+                if abs(rel @ t) <= pair["offset"][1] + 0.2 and d_wall - (q[4] - centre) @ -n <= 0.45:
+                    blocked = "foreign_in_zone"
+                    break
+            if blocked:
+                break
+        if blocked:
+            reject(blocked)
             continue
         half_s = rs.get("half_size", 0.25)
         start = centre + rng.uniform(-half_s, half_s, 2)

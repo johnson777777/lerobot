@@ -21,6 +21,20 @@ background:
     corner_margin: 0.03              # [P] between an object and the side wall at a corner
     min_gap: 0.03                    # [P] between two objects
     robot_start: {half_size: 0.25, yaw_deg: [-180.0, 180.0]}   # [P] the robot starts within +-0.25 m of the centre
+    # paired layout (arena.py paired=True, nav_object.py --layout paired), the user's idea of 2026-12-07: the small
+    # objects beside the container they go to (the place tasks of jjjff/lekiwi-all), so the robot drives to the
+    # container first (seen from anywhere) and looks for the small object only near it
+    pairing:
+      groups:
+        green_box: [m5x40_screw_a, m5x40_screw_b]
+        blue_box: [phillips_screwdriver, slotted_screwdriver, cutter]
+        mesh_pen_cup: [marker_red, marker_blue]
+      # along the wall, container middle to object middle (m). 0.55 at most (2026-12-07): from the search path
+      # (search_room either side of the stand-off) the front camera sees the floor at the wall up to ~0.73 m from
+      # the stand-off, so the object's far end stays in the image (0.70 left half a marker outside it)
+      offset: [0.20, 0.55]
+      search_room: 0.35              # [P] the robot drives this far along the wall on either side of the stand-off
+      own_wall: true                 # each container of a group on a wall of its own (3 groups, 4 walls), 2026-12-07
 robot:
   pose: [0.0, 0.0, 0.0]
 verification:

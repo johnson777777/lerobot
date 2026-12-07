@@ -30,7 +30,7 @@ from pathlib import Path
 import cv2
 import mujoco
 import numpy as np
-from arena import TARGETS, footprints, reference_point, sample_arena_layout
+from arena import TARGETS, footprints, pairing, reference_point, sample_arena_layout
 from nav_box import (
     ARM_KEYS_DS,
     ARM_RAMP_S,
@@ -241,16 +241,35 @@ class OracleEstimator:
     - heading: the wall-foot line nearest the target (wall_lines on pixels that are not robot or object), else the
       container's own edge yaw; both through YawGate; a container yaw > 30 deg off the wall is a flip and dropped."""
 
-    def __init__(self, cam: FrontCamera, seg: Segmenter, oid: str, size: np.ndarray, self_mask: np.ndarray):
+    def __init__(
+        self,
+        cam: FrontCamera,
+        seg: Segmenter | None,
+        oid: str,
+        size: np.ndarray,
+        self_mask: np.ndarray,
+        min_px: int | None = None,
+        class_level: bool = False,
+        gate=None,
+    ):
+        """seg: None when the masks come from elsewhere (from_mask, vision.py); min_px: the detection floor (pixels of
+        the instance; default the target's seen_at_reset floor); class_level: any object of the target's category is
+        the target (M5 screws always); gate: (right, forward) -> bool, instances outside it are not seen (two_stage:
+        only near the container)."""
         self.cam, self.spec = cam, TARGETS[oid]
         cat = self.spec["category"]
+        self.min_px = max(self.spec["min_px"], min_px or 0)
+        self.gate = gate
+        names = seg.names if seg is not None else []
         same = [
-            o for o in seg.names if o == oid or (cat == "screw" and TARGETS.get(o, {}).get("category") == cat)
+            o
+            for o in names
+            if o == oid or ((class_level or cat == "screw") and TARGETS.get(o, {}).get("category") == cat)
         ]
-        self.ids = [seg.names.index(o) for o in same]
+        self.ids = [names.index(o) for o in same]
         self.size = np.array(size, float)  # footprint long side, short side, height
         self.box = MaskBoxEstimator(cam, self.size, self_mask) if cat == "container" else None
-        self.gate = YawGate()
+        self.yaw_gate = YawGate()
         self.last: np.ndarray | None = None  # (right, forward) of the last estimate
         self.line: dict | None = None
 
@@ -260,7 +279,7 @@ class OracleEstimator:
         n, comp, stats, _ = cv2.connectedComponentsWithStats(
             cv2.dilate(mask.astype(np.uint8), np.ones((7, 7), np.uint8)), connectivity=8
         )
-        if n <= 2:
+        if n <= 2 and self.gate is None:
             return mask
         best, key = None, None
         for k in range(1, n):
@@ -271,20 +290,39 @@ class OracleEstimator:
             pts = floor_points(self.cam, xs + 0.5, ys + 0.5, self.size[2] / 2)
             if not len(pts):
                 continue
+            if self.gate is not None and not self.gate(*pts.mean(0)):
+                continue
             score = np.linalg.norm(pts.mean(0) - self.last) if self.last is not None else -len(xs)
             if key is None or score < key:
                 best, key = part, score
+        if best is None and self.gate is not None:
+            return np.zeros_like(mask)
         return best if best is not None else mask
 
+    def point(self, mask: np.ndarray) -> tuple[float, float] | None:
+        """(right, forward) of an object to be grasped: its mask back-projected to half the class height, the mean."""
+        ys, xs = np.nonzero(mask)
+        pts = floor_points(self.cam, xs + 0.5, ys + 0.5, self.size[2] / 2)
+        if not len(pts):
+            return None
+        right, fwd = pts.mean(0)
+        return float(right), float(fwd)
+
     def __call__(self, rgb: np.ndarray, lab: np.ndarray, dtheta_deg: float) -> dict | None:
-        self.gate.turn(dtheta_deg)
-        mask = np.isin(lab, self.ids)
-        if mask.sum() < self.spec["min_px"]:
+        return self.from_mask(rgb, np.isin(lab, self.ids), lab == Segmenter.BACKGROUND, dtheta_deg)
+
+    def from_mask(
+        self, rgb: np.ndarray, mask: np.ndarray, valid: np.ndarray, dtheta_deg: float
+    ) -> dict | None:
+        """The estimate from a mask of the target's class (any number of instances) and `valid`, the pixels that are
+        neither robot nor object (for the wall-foot line). dtheta_deg: the robot's turn since the last call."""
+        self.yaw_gate.turn(dtheta_deg)
+        if mask.sum() < self.min_px:
             if self.box is not None:
                 self.box.last = None
             return None
         mask = self._blob(mask)
-        if mask.sum() < self.spec["min_px"]:  # the instance itself, not scattered pixels of the class
+        if mask.sum() < self.min_px:  # the instance itself, not scattered pixels of the class
             return None
         psi_obj = None
         if self.box is not None:
@@ -297,18 +335,24 @@ class OracleEstimator:
                 return None
             fwd, right, psi_obj = b["forward"], b["right"], b["yaw_deg"]
         else:
-            ys, xs = np.nonzero(mask)
-            pts = floor_points(self.cam, xs + 0.5, ys + 0.5, self.size[2] / 2)
-            if not len(pts):
+            p = self.point(mask)
+            if p is None:
                 return None
-            right, fwd = pts.mean(0)
+            right, fwd = p
         self.last = np.array([right, fwd])
         self.line = None
-        for ln in wall_lines(self.cam, rgb, lab == Segmenter.BACKGROUND):
+        # where the target meets the floor: the lowest mask pixel of each column, on the floor. A floor point like the
+        # wall foot, so a camera pitch error moves both alike (1 deg moves a floor point at 0.8 m by ~15 cm, the
+        # silhouette fit of a container much less: compared with the fit, the wall of the round tin fell in front)
+        cols = np.nonzero(mask.any(0))[0]
+        low = mask.shape[0] - 1 - np.argmax(mask[::-1, cols], axis=0)
+        foot = floor_points(self.cam, cols + 0.5, low + 1.0)
+        for ln in wall_lines(self.cam, rgb, valid):
             off = abs(float(np.cross(self.last - ln["point"], ln["dir"])))
             nrm = np.array([-ln["dir"][1], ln["dir"][0]])
             nrm = nrm if ln["point"] @ nrm > 0 else -nrm  # away from the robot
-            behind = ln["point"] @ nrm > self.last @ nrm - 0.02  # the target's wall is behind the target
+            ref = float(np.median(foot @ nrm)) if len(foot) else float(self.last @ nrm)
+            behind = ln["point"] @ nrm > ref - 0.02  # the target's wall is behind the target
             if off < 0.35 and behind and (self.line is None or off < self.line["offset"]):
                 self.line = {**ln, "offset": off}
         psi_wall = self.line["yaw_deg"] if self.line else None
@@ -318,7 +362,7 @@ class OracleEstimator:
         cand = psi_wall if psi_wall is not None else psi_obj
         if src is None and psi_obj is not None:
             src = "object"
-        psi = self.gate(cand)
+        psi = self.yaw_gate(cand)
         if psi is None:
             psi, src = 0.0, "none"
         elif cand is None or psi != cand:
@@ -345,20 +389,25 @@ def ref_in_image(cam: FrontCamera, fwd: float, right: float) -> bool:
     return px is not None and 0 <= px[0, 0] <= cam.w and 0 <= px[0, 1] <= cam.h
 
 
-def judge(sim: ParaFlexLeKiwiSim, cam: FrontCamera, layout: dict, oid: str) -> dict:
+def judge(
+    sim: ParaFlexLeKiwiSim, cam: FrontCamera, layout: dict, oid: str, class_level: bool = False
+) -> dict:
+    """Where the robot stopped against the target's region. Either M5 screw counts; with class_level any object of
+    the target's category counts, each with its own reference point and wall."""
     t = TARGETS[oid]
     x, y, th = sim.base_pose
-    side, normal = layout["walls"][oid]
-    yaw_err = wrap_deg(
-        math.degrees(wall_heading(normal) - th)
-    )  # + = the robot should turn CCW to face the wall
+
+    def yaw_to_wall(o: str) -> float:  # + = the robot should turn CCW to face the wall
+        return wrap_deg(math.degrees(wall_heading(layout["walls"][o][1]) - th))
+
+    yaw_err = yaw_to_wall(oid)
     cands = (
         [o for o in TARGETS if TARGETS[o]["category"] == t["category"] and o in layout["objects"]]
-        if t["category"] == "screw"
+        if t["category"] == "screw" or class_level
         else [oid]
     )
     best = None
-    for o in cands:  # either M5 screw counts
+    for o in cands:
         fwd, right, _ = rel_pose((x, y, th), object_ref(sim, o), 0.0)
         reg = t["region"]
         ok = reg["forward"][0] <= fwd <= reg["forward"][1] and reg["right"][0] <= right <= reg["right"][1]
@@ -378,18 +427,144 @@ def judge(sim: ParaFlexLeKiwiSim, cam: FrontCamera, layout: dict, oid: str) -> d
             "object": o,
             "forward": fwd,
             "right": right,
-            "yaw_deg": yaw_err,
+            "yaw_deg": yaw_to_wall(o) if class_level else yaw_err,
             "in_region": bool(ok),
             "middle_in_region": bool(middle_ok),
         }
-        if best is None or (r["in_region"] and not best["in_region"]):
+        if class_level:  # the one in its region, else the one nearest the aim
+            key = (not r["in_region"], math.hypot(fwd - t["aim"], right))
+            if best is None or key < best[0]:
+                best = (key, r)
+        elif best is None or (r["in_region"] and not best["in_region"]):
             best = r
-    return best
+    return best[1] if class_level else best
+
+
+class EpisodeIO:
+    """The 30 Hz steps of one episode and their bookkeeping: robot contacts, the viewer inset, the video (front image
+    with the estimate's mask and wall line, optionally the overview)."""
+
+    def __init__(self, sim, cam, oid, video=None, view=False, overview=False, render=True):
+        self.sim, self.cam, self.oid = sim, cam, oid
+        self.video, self.view, self.overview, self.render = video, view, overview, render
+        self.writer = None
+        self.contacts: set[str] = set()
+        self.steps = 0
+        self.obs: dict | None = None
+        self.est: dict | None = None
+        self.estimator = None
+
+    def tick(self, cmd: dict, label: str) -> None:
+        sim, cam = self.sim, self.cam
+        obs = sim.step(cmd, render=self.render)
+        if obs is None:
+            obs = {
+                k: float(v)
+                for k, v in zip(("x.vel", "y.vel", "theta.vel"), sim.state_vector()[6:], strict=True)
+            }
+        self.obs, self.steps = obs, self.steps + 1
+        self.contacts |= robot_contacts(sim) - {"floor"}
+        if self.view:
+            if obs.get("front") is not None:
+                sim.show_in_viewer({"front": obs["front"]}, width=480)
+            if not sim.viewer.is_running():
+                raise KeyboardInterrupt
+        if self.video is not None and obs.get("front") is not None:
+            img = obs["front"].copy()
+            e = self.est
+            if e is not None:
+                cs, _ = cv2.findContours(
+                    e["mask"].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                cv2.drawContours(img, cs, -1, (255, 0, 255), 2)
+                ln = self.estimator.line if self.estimator is not None else None
+                if ln is not None:
+                    ends = np.array([[*(ln["point"] + k * 0.5 * ln["dir"]), -cam.root_z] for k in (-1, 1)])
+                    px = cam.project(ends)
+                    if px is not None and np.abs(px).max() < 1e4:
+                        cv2.line(
+                            img, tuple(int(v) for v in px[0]), tuple(int(v) for v in px[1]), (255, 60, 60), 2
+                        )
+                cv2.putText(
+                    img,
+                    f"est fwd={e['forward']:.2f} right={e['right']:+.2f} yaw={e['yaw_deg']:+.1f} "
+                    f"({e['yaw_from']}) {e['px']}px",
+                    (8, 450),
+                    0,
+                    0.5,
+                    (255, 255, 0),
+                    1,
+                )
+            cv2.putText(
+                img, f"{label} {self.oid} t={self.steps / FPS:4.1f}s", (8, 470), 0, 0.5, (255, 255, 0), 1
+            )
+            if self.overview and obs.get("overview") is not None:
+                top = cv2.resize(
+                    obs["overview"], (round(480 * obs["overview"].shape[1] / obs["overview"].shape[0]), 480)
+                )
+                if self.contacts:
+                    cv2.putText(
+                        top, "CONTACT " + ",".join(sorted(self.contacts)), (8, 24), 0, 0.6, (255, 80, 80), 2
+                    )
+                img = np.hstack([img, top])
+            if self.writer is None:
+                self.video.parent.mkdir(parents=True, exist_ok=True)
+                self.writer = cv2.VideoWriter(
+                    str(self.video), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (img.shape[1], img.shape[0])
+                )
+            self.writer.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+
+    def arm_ramp(self, a: np.ndarray, b: np.ndarray, label: str) -> None:
+        n = round(ARM_RAMP_S * FPS)
+        for i in range(n + round(0.2 * FPS)):
+            q = a + min(1.0, (i + 1) / n) * (b - a)
+            self.tick(
+                {
+                    **dict(zip(ARM_KEYS_DS, q.tolist(), strict=True)),
+                    "x.vel": 0.0,
+                    "y.vel": 0.0,
+                    "theta.vel": 0.0,
+                },
+                label,
+            )
+
+    def odometry(self, odo_error: float) -> np.ndarray:
+        """x.vel, y.vel, theta.vel read back, with the scale error of the wheel odometry."""
+        o = self.obs
+        return np.array([o["x.vel"], o["y.vel"], o["theta.vel"]]) * (1.0 + odo_error)
+
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.release()
+
+
+def failure_reason(success: bool, contacts, done: bool, seen: bool, in_region: bool) -> str:
+    if success:
+        return "ok"
+    if contacts:
+        return "contact"
+    if not seen:
+        return "not_found"
+    if not done:
+        return "timeout"
+    return "out_of_region" if not in_region else "other"
 
 
 def run_episode(
-    sim, cam, layout, oid, mode, max_s, video=None, view=False, odo_error=0.0, overview=False
+    sim,
+    cam,
+    layout,
+    oid,
+    mode,
+    max_s,
+    video=None,
+    view=False,
+    odo_error=0.0,
+    overview=False,
+    floors: dict | None = None,
+    class_level: bool = False,
 ) -> dict:
+    """Direct: search by turning in place, approach the target's stand-off, straight in on odometry."""
     t0 = time.time()
     sim.reset(layout=layout["objects"], robot_pose=layout["robot"], settle_s=0.2)
     rest = sim.state_vector()[:5].copy()
@@ -403,109 +578,42 @@ def run_episode(
         ctrl = Controller(goal_forward=spec["aim"], standoff=spec["standoff"])
     side, normal = layout["walls"][oid]
     heading = wall_heading(normal)
-    state = {"writer": None, "contacts": set(), "steps": 0, "obs": None, "est": None, "estimator": None}
-    render = mode == "oracle" or video is not None or view
-    errs, at_final, yaw_src = [], None, {}
+    io = EpisodeIO(sim, cam, oid, video, view, overview, render=mode == "oracle" or video is not None or view)
+    errs, at_final, yaw_src, first_seen = [], None, {}, None
 
-    def tick(cmd, label):
-        obs = sim.step(cmd, render=render)
-        if obs is None:
-            obs = {
-                k: float(v)
-                for k, v in zip(("x.vel", "y.vel", "theta.vel"), sim.state_vector()[6:], strict=True)
-            }
-        state["obs"], state["steps"] = obs, state["steps"] + 1
-        state["contacts"] |= robot_contacts(sim) - {"floor"}
-        if view:
-            if obs.get("front") is not None:
-                sim.show_in_viewer({"front": obs["front"]}, width=480)
-            if not sim.viewer.is_running():
-                raise KeyboardInterrupt
-        if video is not None and obs.get("front") is not None:
-            img = obs["front"].copy()
-            e = state["est"]
-            if e is not None:
-                cs, _ = cv2.findContours(
-                    e["mask"].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                )
-                cv2.drawContours(img, cs, -1, (255, 0, 255), 2)
-                ln = state["estimator"].line
-                if ln is not None:
-                    ends = np.array([[*(ln["point"] + k * 0.5 * ln["dir"]), -cam.root_z] for k in (-1, 1)])
-                    px = cam.project(ends)
-                    if px is not None and np.abs(px).max() < 1e4:
-                        cv2.line(
-                            img, tuple(int(v) for v in px[0]), tuple(int(v) for v in px[1]), (255, 60, 60), 2
-                        )
-                cv2.putText(
-                    img,
-                    f"est fwd={e['forward']:.2f} right={e['right']:+.2f} yaw={e['yaw_deg']:+.1f} "
-                    f"({e['yaw_from']})",
-                    (8, 450),
-                    0,
-                    0.5,
-                    (255, 255, 0),
-                    1,
-                )
-            cv2.putText(
-                img, f"{label} {oid} t={state['steps'] / FPS:4.1f}s", (8, 470), 0, 0.5, (255, 255, 0), 1
-            )
-            if overview and obs.get("overview") is not None:
-                top = cv2.resize(
-                    obs["overview"], (round(480 * obs["overview"].shape[1] / obs["overview"].shape[0]), 480)
-                )
-                if state["contacts"]:
-                    cv2.putText(
-                        top,
-                        "CONTACT " + ",".join(sorted(state["contacts"])),
-                        (8, 24),
-                        0,
-                        0.6,
-                        (255, 80, 80),
-                        2,
-                    )
-                img = np.hstack([img, top])
-            if state["writer"] is None:
-                video.parent.mkdir(parents=True, exist_ok=True)
-                state["writer"] = cv2.VideoWriter(
-                    str(video), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (img.shape[1], img.shape[0])
-                )
-            state["writer"].write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
-
-    def arm_ramp(a, b, label):
-        n = round(ARM_RAMP_S * FPS)
-        for i in range(n + round(0.2 * FPS)):
-            q = a + min(1.0, (i + 1) / n) * (b - a)
-            tick(
-                {
-                    **dict(zip(ARM_KEYS_DS, q.tolist(), strict=True)),
-                    "x.vel": 0.0,
-                    "y.vel": 0.0,
-                    "theta.vel": 0.0,
-                },
-                label,
-            )
-
-    arm_ramp(rest, np.array(TRAVEL_POSE), "FOLD")
+    io.arm_ramp(rest, np.array(TRAVEL_POSE), "FOLD")
     if mode == "oracle":
-        state["estimator"] = OracleEstimator(cam, seg, oid, class_size(sim, oid), seg() == Segmenter.ROBOT)
+        io.estimator = OracleEstimator(
+            cam,
+            seg,
+            oid,
+            class_size(sim, oid),
+            seg() == Segmenter.ROBOT,
+            min_px=(floors or {}).get(spec["category"]),
+            class_level=class_level,
+        )
     for _ in range(round(max_s * FPS)):
         x, y, th = sim.base_pose
         fwd, right, _ = rel_pose((x, y, th), object_ref(sim, oid), 0.0)
         psi_true = wrap_deg(math.degrees(heading - th))
-        obs = state["obs"]
-        odo = np.array([obs["x.vel"], obs["y.vel"], obs["theta.vel"]]) * (1.0 + odo_error)
+        odo = io.odometry(odo_error)
         est = None
         if mode == "privileged" and ref_in_image(cam, fwd, right):
             est = {"forward": fwd, "right": right, "yaw_deg": psi_true}
         elif mode == "oracle" and ctrl.phase in ("FINAL", "DONE"):
-            state["est"] = None  # the blind leg
+            io.est = None  # the blind leg
         elif mode == "oracle":
-            est = state["estimator"](obs["front"], seg(), odo[2] / FPS)
-            state["est"] = est
+            est = io.estimator(io.obs["front"], seg(), odo[2] / FPS)
+            io.est = est
             if est is not None:
+                if first_seen is None:
+                    first_seen = {
+                        "t": round(io.steps / FPS, 2),
+                        "px": est["px"],
+                        "range": round(math.hypot(est["forward"], est["right"]), 3),
+                    }
                 yaw_src[est["yaw_from"]] = yaw_src.get(est["yaw_from"], 0) + 1
-                if mode == "oracle" and ctrl.phase == "APPROACH" and fwd < 1.0:
+                if ctrl.phase == "APPROACH" and fwd < 1.0:
                     errs.append(
                         [est["forward"] - fwd, est["right"] - right, wrap_deg(est["yaw_deg"] - psi_true)]
                     )
@@ -514,36 +622,231 @@ def run_episode(
         if phase != "FINAL" and ctrl.phase == "FINAL" and ctrl.filt is not None:
             f = ctrl.filt
             at_final = [round(f[0] - fwd, 4), round(f[1] - right, 4), round(wrap_deg(f[2] - psi_true), 2)]
-        tick(cmd, ctrl.phase)
+        io.tick(cmd, ctrl.phase)
         if ctrl.phase == "DONE":
             break
-    arm_ramp(np.array(TRAVEL_POSE), rest, "UNFOLD")
-    if state["writer"] is not None:
-        state["writer"].release()
-    j = judge(sim, cam, layout, oid)
+    io.arm_ramp(np.array(TRAVEL_POSE), rest, "UNFOLD")
+    io.close()
+    j = judge(sim, cam, layout, oid, class_level)
+    success = bool(j["in_region"] and not io.contacts and ctrl.phase == "DONE")
+    seen = first_seen is not None or mode == "privileged"
     return {
         "target": oid,
         "category": spec["category"],
         "mode": mode,
-        "success": bool(j["in_region"] and not state["contacts"] and ctrl.phase == "DONE"),
+        "strategy": "direct",
+        "success": success,
+        "reason": failure_reason(success, io.contacts, ctrl.phase == "DONE", seen, j["in_region"]),
         "in_region": j["in_region"],
         "done": ctrl.phase == "DONE",
-        "contacts": sorted(state["contacts"]),
+        "contacts": sorted(io.contacts),
         "judged_object": j["object"],
         "middle_in_region": j["middle_in_region"],
+        "first_seen": first_seen,  # oracle: first frame with a detection: time s, instance px, estimated range m
         "est_error_at_final": at_final,  # filtered estimate - truth when the blind leg starts: fwd m, right m, yaw deg
         "est_mae_near": (
             np.round(np.abs(errs).mean(0), 4).tolist() if errs else None
         ),  # APPROACH, target < 1 m
         "yaw_from": yaw_src,
-        "yaw_rejected": state["estimator"].gate.rejected if state["estimator"] else 0,
+        "yaw_rejected": io.estimator.yaw_gate.rejected if io.estimator else 0,
         "final": {k: round(float(j[k]), 4) for k in ("forward", "right", "yaw_deg")},
         "error_to_aim": [round(j["forward"] - spec["aim"], 4), round(j["right"], 4)],
-        "time_s": round(state["steps"] / FPS, 2),
+        "time_s": round(io.steps / FPS, 2),
         "wall_s": round(time.time() - t0, 1),
         "wall": side,
         "start": layout["robot"],
     }
+
+
+class WallSearch:
+    """Stage 2 of the two-stage approach. From the container's stand-off, facing its wall: drive along the wall, first
+    left then right, up to `room` m from the start each way, heading and distance to the wall held on odometry, until
+    the target is seen. Odometry from the start of the search (with the run's odometry error) also gives the gate: only
+    instances near the wall beside the container count (start frame: `depth` m ahead, within `reach` m to the side).
+    dwell_s: hold still this long at the end of each leg (more looks for a detector that sees a small object only in
+    some frames); revisit(left): one more leg, to a place along the wall."""
+
+    def __init__(
+        self, room: float, speed: float = 0.12, depth=(0.25, 0.90), reach: float = 0.85, dwell_s: float = 0.0
+    ):
+        self.room, self.speed, self.depth, self.reach = room, speed, depth, reach
+        self.pose = np.zeros(3)  # left m, forward m, yaw deg (+ CCW) since the start
+        self.legs = [room, -room]
+        self.leg = 0
+        self.travelled = 0.0
+        self.dwell_n, self.held = round(dwell_s * FPS), 0
+
+    def revisit(self, left: float) -> None:
+        self.legs.append(float(np.clip(left, -self.room, self.room)))
+
+    def update(self, odo_vel: np.ndarray) -> None:
+        dt, a = 1.0 / FPS, math.radians(self.pose[2])
+        df = (math.cos(a) * odo_vel[0] - math.sin(a) * odo_vel[1]) * dt
+        dl = (math.sin(a) * odo_vel[0] + math.cos(a) * odo_vel[1]) * dt
+        self.pose += [dl, df, odo_vel[2] * dt]
+        self.travelled += math.hypot(dl, df)
+
+    def to_start(self, right: float, fwd: float) -> tuple[float, float]:
+        """A point of the current robot frame (right, forward) in the start frame (right, forward)."""
+        a = math.radians(self.pose[2])
+        return (
+            math.cos(a) * right - math.sin(a) * fwd - self.pose[0],
+            math.sin(a) * right + math.cos(a) * fwd + self.pose[1],
+        )
+
+    def gate(self, right: float, fwd: float, margin: float = 0.0) -> bool:
+        x, y = self.to_start(right, fwd)
+        return self.depth[0] - margin <= y <= self.depth[1] + margin and abs(x) <= self.reach + margin
+
+    def __call__(self) -> dict | None:
+        """The next command, None when both legs are done."""
+        while self.leg < len(self.legs) and abs(self.legs[self.leg] - self.pose[0]) < 0.01:
+            if self.held < self.dwell_n:
+                self.held += 1
+                return {
+                    "x.vel": float(-2.0 * self.pose[1]),
+                    "y.vel": 0.0,
+                    "theta.vel": float(-2.0 * self.pose[2]),
+                }
+            self.leg += 1
+            self.held = 0
+        if self.leg >= len(self.legs):
+            return None
+        err = self.legs[self.leg] - self.pose[0]
+        return {
+            "x.vel": float(-2.0 * self.pose[1]),
+            "y.vel": float(np.clip(2.0 * err, -self.speed, self.speed)),
+            "theta.vel": float(-2.0 * self.pose[2]),
+        }
+
+
+def run_two_stage(
+    sim,
+    cam,
+    layout,
+    oid,
+    container,
+    max_s,
+    video=None,
+    view=False,
+    odo_error=0.0,
+    overview=False,
+    floors: dict | None = None,
+    room: float = 0.35,
+) -> dict:
+    """Oracle only. Stage 1: the container's stand-off (seen from anywhere), no blind leg. Stage 2: WallSearch for any
+    object of the target's category near the container, then approach and the blind leg as `run_episode`."""
+    t0 = time.time()
+    sim.reset(layout=layout["objects"], robot_pose=layout["robot"], settle_s=0.2)
+    rest = sim.state_vector()[:5].copy()
+    spec, cspec = TARGETS[oid], TARGETS[container]
+    floors = floors or {}
+    if not hasattr(sim, "_segmenter"):
+        sim._segmenter = Segmenter(sim)
+    seg = sim._segmenter
+    io = EpisodeIO(sim, cam, oid, video, view, overview, render=True)
+    n_max = round(max_s * FPS)
+    io.arm_ramp(rest, np.array(TRAVEL_POSE), "FOLD")
+    robot_mask = seg() == Segmenter.ROBOT
+    # stage 1
+    ctrl = Controller(alpha=0.4, stable_frames=6, goal_forward=cspec["standoff"], standoff=cspec["standoff"])
+    io.estimator = OracleEstimator(
+        cam, seg, container, class_size(sim, container), robot_mask, min_px=floors.get(cspec["category"])
+    )
+    steps0 = io.steps
+    while io.steps - steps0 < n_max and ctrl.phase != "DONE":
+        odo = io.odometry(odo_error)
+        est = None
+        if ctrl.phase not in ("FINAL", "DONE"):
+            est = io.estimator(io.obs["front"], seg(), odo[2] / FPS)
+        io.est = est
+        io.tick(ctrl(est, odo), f"1:{container}")
+    stage1 = {"done": ctrl.phase == "DONE", "time_s": round((io.steps - steps0) / FPS, 2)}
+    # stage 2
+    search = WallSearch(room)
+    io.estimator = OracleEstimator(
+        cam,
+        seg,
+        oid,
+        class_size(sim, oid),
+        robot_mask,
+        min_px=floors.get(spec["category"]),
+        class_level=True,
+        gate=search.gate,
+    )
+    ctrl2 = Controller(alpha=0.4, stable_frames=6, goal_forward=spec["aim"], standoff=spec["standoff"])
+    searching, hits, first_seen, yaw_src = True, 0, None, {}
+    while stage1["done"] and io.steps - steps0 < n_max and ctrl2.phase != "DONE":
+        odo = io.odometry(odo_error)
+        search.update(odo)
+        est = None
+        if ctrl2.phase not in ("FINAL", "DONE"):
+            est = io.estimator(io.obs["front"], seg(), odo[2] / FPS)
+        io.est = est
+        if est is not None:
+            yaw_src[est["yaw_from"]] = yaw_src.get(est["yaw_from"], 0) + 1
+            if first_seen is None:
+                first_seen = {
+                    "t": round(io.steps / FPS, 2),
+                    "px": est["px"],
+                    "range": round(math.hypot(est["forward"], est["right"]), 3),
+                    "searched_m": round(search.travelled, 3),
+                }
+        if searching:
+            hits = hits + 1 if est is not None else 0
+            if hits < 3:
+                cmd = search()
+                if cmd is None:
+                    break  # not found near the container
+                io.tick(cmd, "2:SEARCH")
+                continue
+            searching = False
+        io.tick(ctrl2(est, odo), f"2:{ctrl2.phase}")
+    io.arm_ramp(np.array(TRAVEL_POSE), rest, "UNFOLD")
+    io.close()
+    j = judge(sim, cam, layout, oid, class_level=True)
+    done = ctrl2.phase == "DONE"
+    success = bool(j["in_region"] and not io.contacts and done)
+    reason = failure_reason(success, io.contacts, done, first_seen is not None, j["in_region"])
+    if not stage1["done"] and not success:
+        reason = "stage1_" + ("contact" if io.contacts else "not_reached")
+    return {
+        "target": oid,
+        "category": spec["category"],
+        "mode": "oracle",
+        "strategy": "two_stage",
+        "container": container,
+        "success": success,
+        "reason": reason,
+        "in_region": j["in_region"],
+        "done": done,
+        "contacts": sorted(io.contacts),
+        "judged_object": j["object"],
+        "middle_in_region": j["middle_in_region"],
+        "stage1": stage1,
+        "first_seen": first_seen,  # stage 2: time s, instance px, estimated range m, distance driven searching m
+        "searched_m": round(search.travelled, 3),
+        "yaw_from": yaw_src,
+        "yaw_rejected": io.estimator.yaw_gate.rejected,
+        "final": {k: round(float(j[k]), 4) for k in ("forward", "right", "yaw_deg")},
+        "error_to_aim": [round(j["forward"] - spec["aim"], 4), round(j["right"], 4)],
+        "time_s": round(io.steps / FPS, 2),  # with the fold and unfold, as run_episode
+        "wall_s": round(time.time() - t0, 1),
+        "wall": layout["walls"][j["object"]][0],
+        "start": layout["robot"],
+    }
+
+
+def parse_floors(items: list[str] | None) -> dict:
+    """['screw=80', 'tool=400'] -> {'screw': 80, 'tool': 400} (category -> px)"""
+    out = {}
+    for it in items or []:
+        k, v = it.split("=")
+        cats = {t["category"] for t in TARGETS.values()}
+        if k not in cats:
+            raise ValueError(f"--floor {it}: category must be one of {sorted(cats)}")
+        out[k] = int(v)
+    return out
 
 
 def main() -> None:
@@ -557,11 +860,33 @@ def main() -> None:
     ap.add_argument(
         "--odo-error", type=float, default=0.0, help="Scale error of the wheel odometry (e.g. 0.03)."
     )
+    ap.add_argument(
+        "--layout", choices=("free", "paired"), default="free", help="paired: arena.pairing groups."
+    )
+    ap.add_argument(
+        "--strategy",
+        choices=("direct", "two_stage"),
+        default="direct",
+        help="two_stage (oracle, paired layout): the target's container first, then search beside it.",
+    )
+    ap.add_argument(
+        "--floor",
+        nargs="*",
+        metavar="CATEGORY=PX",
+        help="Detection floor per category (screw, marker, tool, container): an instance is seen only with at least "
+        "this many pixels. Default: the configs' seen_at_reset floors (screw 20, others 200).",
+    )
+    ap.add_argument(
+        "--class-level", action="store_true", help="Any object of the target's category is the target."
+    )
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--video-dir", type=Path)
     ap.add_argument("--video-overview", action="store_true")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args()
+    if args.strategy == "two_stage" and (args.mode != "oracle" or args.layout != "paired"):
+        ap.error("--strategy two_stage needs --mode oracle --layout paired")
+    floors = parse_floors(args.floor)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", force=True)
     rng = np.random.default_rng(args.seed)
     cams = ("front", "overview") if args.video_overview else ("front",)
@@ -570,30 +895,56 @@ def main() -> None:
         cam = FrontCamera(sim)
         sim._arena_fps = footprints(sim)
         sim._arena_heights = _heights(sim)
+        pair = pairing(sim.cfg)
         try:
             for oid in args.targets:
                 for ep in range(args.episodes):
-                    layout = sample_arena_layout(sim, rng)
+                    layout = sample_arena_layout(sim, rng, paired=args.layout == "paired")
+                    if layout is None:
+                        logging.warning("%s %02d: no layout found", oid, ep)
+                        continue
                     video = args.video_dir / f"{oid}_{ep:02d}.mp4" if args.video_dir else None
-                    r = run_episode(
-                        sim,
-                        cam,
-                        layout,
-                        oid,
-                        args.mode,
-                        args.max_seconds,
-                        video,
-                        args.view,
-                        args.odo_error,
-                        args.video_overview,
-                    )
+                    common = {
+                        "video": video,
+                        "view": args.view,
+                        "odo_error": args.odo_error,
+                        "overview": args.video_overview,
+                        "floors": floors,
+                    }
+                    if args.strategy == "two_stage":
+                        container = pair["partner"].get(oid)
+                        if container is None:
+                            raise ValueError(f"{oid} is in no pairing group")
+                        r = run_two_stage(
+                            sim,
+                            cam,
+                            layout,
+                            oid,
+                            container,
+                            args.max_seconds,
+                            room=pair["search_room"],
+                            **common,
+                        )
+                    else:
+                        r = run_episode(
+                            sim,
+                            cam,
+                            layout,
+                            oid,
+                            args.mode,
+                            args.max_seconds,
+                            class_level=args.class_level,
+                            **common,
+                        )
                     r["episode"] = ep
+                    r["layout"] = args.layout
                     results.append(r)
                     logging.info(
-                        "%-22s %02d: %s final %s contacts %s %.1fs",
+                        "%-22s %02d: %s %-13s final %s contacts %s %.1fs",
                         oid,
                         ep,
                         "OK " if r["success"] else "FAIL",
+                        r["reason"],
                         r["final"],
                         r["contacts"],
                         r["time_s"],
@@ -604,27 +955,35 @@ def main() -> None:
     for oid in args.targets:
         rs = [r for r in results if r["target"] == oid]
         if rs:
+            reasons: dict[str, int] = {}
+            for r in rs:
+                reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
             summary[oid] = {
                 "success": f"{sum(r['success'] for r in rs)}/{len(rs)}",
                 "in_region": sum(r["in_region"] for r in rs),
                 "with_contact": sum(bool(r["contacts"]) for r in rs),
                 "median_time_s": float(np.median([r["time_s"] for r in rs])),
                 "middle_in_region": sum(r["middle_in_region"] for r in rs),
+                "reasons": reasons,
             }
             fin = [r["est_error_at_final"] for r in rs if r.get("est_error_at_final")]
             if fin:
                 summary[oid]["est_error_at_final_median_abs"] = np.round(
                     np.median(np.abs(fin), 0), 4
                 ).tolist()
-    print(json.dumps({"mode": args.mode, "odo_error": args.odo_error, "summary": summary}, indent=1))
+    head = {
+        "mode": args.mode,
+        "odo_error": args.odo_error,
+        "layout": args.layout,
+        "strategy": args.strategy,
+        "class_level": args.class_level or args.strategy == "two_stage",
+        "floors": floors,
+        "seed": args.seed,
+    }
+    print(json.dumps({**head, "summary": summary}, indent=1))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(
-            json.dumps(
-                {"mode": args.mode, "odo_error": args.odo_error, "summary": summary, "episodes": results},
-                indent=1,
-            )
-        )
+        args.output.write_text(json.dumps({**head, "summary": summary, "episodes": results}, indent=1))
 
 
 def _heights(sim) -> dict[str, float]:
