@@ -241,6 +241,11 @@ class ScriptController:
         if self.cfg.script_dry:
             await self._dry_route(items)
             return
+        if self.script.align.enabled and not self.cfg.script_dry and self.s.environment != "dummy":
+            from ..skills.align import preload  # noqa: PLC0415  (transformers only when alignment is on)
+
+            self.bus.log("info", "controller", "loading the alignment detector")
+            await preload(self.script.align, self.categories)
         await self._arm("carry", "close", "start: arm to the carry pose (keeps the front camera clear)")
         for _ in range(self.cfg.max_skips + 1):
             todo = [o for o in items if o.status in ("on_seat", "skipped")]
@@ -276,6 +281,13 @@ class ScriptController:
             self.bus.log("warn", "controller", f"arm pose {pose!r} failed: "
                          f"{(a.result.error if a.result else None) or a.message}")
         return a
+
+    async def _align(self, target: str, seat: str, why: str) -> QueueItem | None:
+        """View alignment before a VLA call (script.align.enabled; skills/align.py). Its result never stops the item."""
+        al = self.script.align
+        if not al.enabled or self.cfg.script_dry or target.split("/")[0] not in al.stages:
+            return None
+        return await self._step("ALIGN", "align_view", {"target": target, "seat": seat}, why)
 
     async def _ret(self, why: str) -> QueueItem:
         return await self._step("RETURN", "return_to_centre", {"mode": "forward"}, why)
@@ -314,6 +326,7 @@ class ScriptController:
                                      f"attempt {attempt}/{pick_retries + 1}")
             if g.status == "SUCCEEDED" or ign:
                 await self._arm("home", "pose", f"{o.label}: arm to home, where the pick demos start")
+                await self._align(f"pick/{o.category}", o.id, f"{o.label}: wrist camera, move to where the pick demos start")
                 self.stats["pick_attempts"] += 1
                 pk = await self._step("PICK", "pick", {"item_id": o.id, "category": o.category},
                                       f"VLA: {self._instr('pick', o.category)}; attempt {attempt}")
@@ -342,6 +355,7 @@ class ScriptController:
             if g.status != "SUCCEEDED" and not ign:
                 await self._ret(f"could not reach the {seat.label}: back to the centre")
                 continue
+            await self._align(f"place/{o.category}", seat.name, f"at the {seat.label}: front camera, move to where the place demos start")
             await self._arm("home", "close", f"at the {seat.label}: arm to home, gripper closed, for the place demo")
             self.stats["place_attempts"] += 1
             pl = await self._step("PLACE", "place", {"item_id": o.id, "station": o.category},

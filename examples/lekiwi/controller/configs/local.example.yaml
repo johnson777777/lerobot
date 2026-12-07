@@ -18,3 +18,4 @@ real:
 script:
   order: [blue_marker, screw_1]  # start with two items; [] = every item of the seat table
   # policy: smolvla               # real VLA (lerobot + GPU); default mock (paraflex only)
+  # align: {enabled: true}         # wrist-camera alignment before every pick (needs transformers + GPU)

@@ -41,6 +41,8 @@ def parse() -> argparse.Namespace:
     ap.add_argument("--slots", help="seat table (default paths.slots, configs/slots.yaml)")
     ap.add_argument("--items", help="comma-separated item seats in order (default script.order / the seat table)")
     ap.add_argument("--policy", choices=["mock", "smolvla"], help="override script.policy")
+    ap.add_argument("--align", nargs="*", choices=["pick", "place"], help="view alignment before the VLA (script.align); no value = the configured stages")
+    ap.add_argument("--seat-noise", type=float, help="paraflex: move every object up to this far off its seat (m)")
     ap.add_argument("--step", action="store_true", help="step-by-step: answer Pass/Fail after every step")
     ap.add_argument("--video", help="write an mp4 (paraflex: overview camera, real: front camera)")
     ap.add_argument("--camera", help="camera(s) for --video, comma-separated, e.g. front,wrist: one mp4 each "
@@ -94,6 +96,13 @@ async def main(a: argparse.Namespace) -> int:
         over.setdefault("script", {})["order"] = [s.strip() for s in a.items.split(",") if s.strip()]
     if a.policy:
         over.setdefault("script", {})["policy"] = a.policy
+    if a.align is not None:
+        al = over.setdefault("script", {}).setdefault("align", {})
+        al["enabled"] = True
+        if a.align:
+            al["stages"] = list(a.align)
+    if a.seat_noise is not None:
+        over.setdefault("paraflex", {})["seat_noise_m"] = a.seat_noise
     rt = Runtime(load_config(a.config, overrides=over))
     videos: list[Video] = []
     try:
@@ -153,6 +162,8 @@ async def main(a: argparse.Namespace) -> int:
                     v = r.get("verification") or {}
                     note = v.get("notes") or r.get("error") or ""
                     print(f"    {st} [{v.get('status') or '-'}] {note}")
+                    if it["action_id"] == "align_view" and r.get("outputs"):  # the alignment's own report
+                        print(f"      align: {json.dumps(r['outputs'])}")
                 elif st == "AWAITING_VERIFICATION" and a.step:
                     ans = await asyncio.to_thread(input, f"    {it['action_id']} done - pass? [Y/n] ")
                     rt.executor.verify(it["execution_id"], not ans.strip().lower().startswith("n"), "CLI operator")

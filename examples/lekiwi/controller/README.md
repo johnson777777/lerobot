@@ -58,6 +58,39 @@ Pass/Fail after every step. `POST /api/sim/reset` puts the objects back.
    ```
    `--step` (CLI) / competition mode off (dashboard): Pass/Fail after every step. Ctrl+C / Stop stops the base and disarms.
 
+View alignment (`script.align`, `--align`): before every pick, with the arm at home, the wrist camera finds the
+item (OWLv2, `perception/owl_detector.py`) and the base turns / drives a few cm so the item sits where it sat at the
+start of the real demonstrations (targets measured on all 305 `jjjff/lekiwi-all` episodes:
+`scripts/align_targets_from_dataset.py`; camera model from the calibrated paraflex sim). Not found = no move. It moves
+only when the item is more than `tol_m` (6 cm) from that spot: in the demos the item starts 4-5 cm from it, 75 %
+within 6-7 cm, so smaller errors are left to the VLA. Place alignment (front camera, container rim) exists but is off
+by default (`stages: [pick]`) and unverified: the rim sits barely below the front camera, so 1 deg of pitch moves its
+range estimate by 6-7 cm. Checked in sim only (ground truth: tools 2.9-4.4 cm off before, 0.4-1.5 cm after); not run
+on the robot yet. Code: `navigation/align.py`, `skills/align.py`.
+
+### Real robot with SmolVLA and view alignment
+
+1. Pi: the host exactly as in the team's `Note.md` (both cameras 640x480, `rotation: 0`: the alignment's camera model
+   and targets are for those frames; another shape is refused, no move), `--host.connection_time_s=3600`.
+2. Workstation `configs/local.yaml`:
+   ```yaml
+   real:
+     remote_ip: <pi ip>
+     motion: {enabled: true, gripper_enabled: true, gripper_range: [2, 60], arm_enabled: true}
+   script:
+     policy: smolvla          # script.smolvla.path / subfolder: the checkpoint
+     align: {enabled: true}   # wrist-camera alignment before every pick (OWLv2, ~600 MB download on first use)
+   ```
+3. First run: one item, step by step, both cameras recorded:
+   ```bash
+   python scripts/run_mission.py --env real --mission scripted_direct --slots configs/slots_contest.yaml \
+       --items blue_marker --align --step --arm --video logs/real1.mp4 --camera front,wrist
+   ```
+   Check `logs/align/*.jpg` (one per look: every box, the chosen one in green, the target cross; colours swapped =
+   flip `script.align.real_frames_bgr`) and the `align:` lines: `err_m` must shrink from round 1 to round 2.
+4. Detection boxes on the recording: `python scripts/overlay_detections.py logs/real1` -> `logs/real1_detections.mp4`.
+5. Contest: `--mission contest --slots configs/slots_contest.yaml --align --arm --video logs/contest.mp4 --camera front,wrist`.
+
 VLA on the robot: `script.policy: smolvla` (+ `real.motion.arm_enabled`). Loads `script.smolvla.path` in-process
 (as `../paraflex_sim/eval_smolvla.py`); **not run yet**.
 

@@ -43,6 +43,23 @@ skills:
     timeout_s: 90
     verification: auto
 
+  - id: align_view
+    display_name: Align the view
+    description: Before a VLA call - look (wrist camera for a pick, arm at home; front camera for a place, arm at carry), find the object or container and, if it is off the spot where the real demonstrations start, turn and drive a few cm to bring it there (script.align). Not found - no move.
+    category: navigation
+    parameters:
+      type: object
+      required: [target]
+      properties:
+        target: {type: string}   # pick/<category> or place/<category>
+        seat: {type: string}     # the seat (logs: sim ground truth)
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.align:align_view_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: auto
+
   - id: arm_pose
     display_name: Arm pose
     description: Move the arm to a named pose (script.poses - home before every VLA call, carry after) and wait until reached. gripper - pose (the pose's value), hold (keep the observed value), open, close. Base held at zero.

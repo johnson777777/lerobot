@@ -8,6 +8,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field
 
+from .align_config import AlignConfig
+
 PACKAGE_ROOT = Path(__file__).resolve().parents[3]  # examples/lekiwi/controller in a source checkout
 
 
@@ -240,6 +242,7 @@ class ScriptConfig(BaseModel):
     vla: VlaRunConfig = Field(default_factory=VlaRunConfig)
     mock_vla: MockVlaConfig = Field(default_factory=MockVlaConfig)
     smolvla: SmolVlaConfig = Field(default_factory=SmolVlaConfig)
+    align: AlignConfig = Field(default_factory=AlignConfig)  # view alignment before every VLA call
     poses: dict[str, dict[str, float]] = Field(default_factory=lambda: {k: dict(v) for k, v in ARM_POSES.items()})
     pose_tol_deg: float = Field(6.0, gt=0)         # arm_pose: reached when every joint is within this (a held
                                                    # marker sags carry 4.1 deg on the real robot, 2026-12-07)
