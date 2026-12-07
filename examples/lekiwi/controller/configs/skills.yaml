@@ -1,0 +1,122 @@
+# Skill registry. The dashboard and the controller are generated from this file.
+#
+# parameters: JSON schema (object). preconditions (checked at dispatch against world-state beliefs):
+#   gripper_empty | {holding: <obj>} | {at_station: <station>} | {object_state: {<obj>: <state>}}
+# effects (applied only after a passed verification):
+#   {station: <station>} | {holding: <obj>} | {held_object: null} | {object_state: {<obj>: <state>}}
+# Values starting with `$` refer to action parameters.
+# implementations: mock = generic timed stand-in (dummy environment); classical = our code drives
+# the robot; policy = the VLA (skills/vla.py; script.policy picks the mock VLA or SmolVLA).
+
+skills:
+  - id: go_to_slot
+    display_name: Go to seat
+    description: Turn to the seat's heading (configs/slots.yaml) from where odometry says the robot is, then drive straight until the robot centre is the seat's standoff short of it (per category for items, place standoff for containers).
+    category: navigation
+    parameters:
+      type: object
+      required: [seat]
+      properties:
+        seat: {type: string}
+        refine_deg: {type: number, minimum: 0, maximum: 30}
+        via_m: {type: number, minimum: 0, maximum: 0.5}   # first back out to this radius (direct route)
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.circle:go_to_slot_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 90
+    verification: auto
+
+  - id: return_to_centre
+    display_name: Return to centre
+    description: Back to the start spot. mode forward (default, camera rule) - back straight along the line just driven if on it, else face the centre and drive forward; omni - drive there without turning.
+    category: navigation
+    parameters:
+      type: object
+      properties:
+        face_heading_deg: {type: number}
+        mode: {type: string, enum: [forward, omni]}
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.circle:return_to_centre_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 90
+    verification: auto
+
+  - id: arm_pose
+    display_name: Arm pose
+    description: Move the arm to a named pose (script.poses - home before every VLA call, carry after) and wait until reached. gripper - pose (the pose's value), hold (keep the observed value), open, close. Base held at zero.
+    category: manipulation
+    parameters:
+      type: object
+      required: [pose]
+      properties:
+        pose: {type: string, enum: [home, carry]}
+        gripper: {type: string, enum: [pose, hold, open, close]}
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.arm:arm_pose_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 30
+    verification: auto
+
+  - id: gripper
+    display_name: Gripper
+    description: Open, close, or open-wait-close the gripper (script.dry values) without moving any other joint. Base held at zero. Dry-run stand-in for pick/place; no success check.
+    category: manipulation
+    parameters:
+      type: object
+      required: [action]
+      properties:
+        action: {type: string, enum: [open, close, cycle]}
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.arm:gripper_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 20
+    verification: auto
+
+  - id: pick
+    display_name: Pick item (VLA)
+    description: Run the VLA with the category's exact instruction (configs/categories.yaml, e.g. "Grab the screw"); base forced to zero; ends by the stop rule (arm back home and still); success = gripper closed on something.
+    category: manipulation
+    parameters:
+      type: object
+      properties:
+        item_id: {type: string}
+        category: {type: string, enum: [screws, tools, markers]}
+      required: [item_id]
+    preconditions: [gripper_empty]
+    effects:
+      - {holding: $item_id}
+    implementations: [mock, policy]
+    default_implementation: policy
+    handlers: {policy: "lekiwi_control.skills.vla:pick_vla"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 120   # 3 VLA attempts x 20 s + arm back home in between
+    verification: auto
+    policy: {kind: vla, model: null, instruction: "{pick_instruction}"}
+
+  - id: place
+    display_name: Place item (VLA)
+    description: Run the VLA with the container's exact instruction (e.g. "Place the screw in the green box"); success = gripper open afterwards. release=true skips the VLA and only opens the gripper (last resort).
+    category: manipulation
+    parameters:
+      type: object
+      properties:
+        item_id: {type: string}
+        station: {type: string, enum: [screws, tools, markers, table]}
+        release: {type: boolean}
+      required: [item_id, station]
+    preconditions:
+      - {holding: $item_id}
+    effects:
+      - {held_object: null}
+      - {object_state: {$item_id: "at_{station}"}}
+    implementations: [mock, policy]
+    default_implementation: policy
+    handlers: {policy: "lekiwi_control.skills.vla:place_vla"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 120   # 3 VLA attempts x 20 s + arm back home in between
+    verification: auto
+    policy: {kind: vla, model: null, instruction: "{place_instruction}"}

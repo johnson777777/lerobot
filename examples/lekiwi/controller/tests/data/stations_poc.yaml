@@ -1,0 +1,11 @@
+# TEST FIXTURE ONLY.
+# Named stations in the table frame. Poses are unknown until the global camera
+# is calibrated: keep them null, never fabricate coordinates.
+stations:
+  - {id: home, label: Home, pose: null}
+  - {id: cube, label: Cube area, pose: null}
+  - {id: basket, label: Basket, pose: null}
+  - {id: tissue, label: Tissue area, pose: null}
+  - {id: trash_bin, label: Trash bin, pose: null}
+  - {id: marker, label: Marker area, pose: null}
+  - {id: tool_bin, label: Tool bin, pose: null}

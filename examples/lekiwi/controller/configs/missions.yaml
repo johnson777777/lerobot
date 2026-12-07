@@ -1,0 +1,38 @@
+# Missions of the script controller. `settings` override the `task:` config for that mission.
+
+missions:
+  - id: dry_centre
+    name: Dry run - back to centre after each subtask
+    description: Mobility test. Per item - go to its seat, open + close the gripper, back to the centre, go to its container, open + close, back to the centre. No VLA, no arm poses, no retries, no success checks. Real robot needs real.motion.gripper_enabled + gripper_range.
+    controller: script
+    settings: {script_dry: true, script_variant: centre}
+
+  - id: dry_direct
+    name: Dry run - straight to the next target
+    description: Same as dry_centre but drives straight from item to container to next item; back to the centre only at the end.
+    controller: script
+    settings: {script_dry: true, script_variant: direct}
+
+  - id: scripted_centre
+    name: Scripted - back to centre after each subtask
+    description: Per item in script.order - go to its seat, arm home, VLA pick, arm carry, back to the centre, go to its container, arm home, VLA place, arm carry, back to the centre. Retries when time allows; ends at the centre.
+    controller: script
+    settings: {script_variant: centre}
+
+  - id: scripted_direct
+    name: Scripted - straight to the next target
+    description: Same as scripted_centre but drives straight from item to container to the next item (back to the centre only to retry and at the end).
+    controller: script
+    settings: {script_variant: direct}
+
+  - id: contest
+    name: Contest - clockwise, no return to the centre, 8 minutes
+    description: The demo run (team decision 2026-12-07). scripted_direct over the seat table's items in table order (configs/slots_contest.yaml lists them clockwise), item -> its container -> next item, back to the centre only at the end. Demo mode (ignore_failures) - one attempt per pick and place, always carries on to the container and the next item. Time limit 8 min of the 10-min demo slot. Use with --slots configs/slots_contest.yaml.
+    controller: script
+    settings: {script_variant: direct, time_limit_s: 480, ignore_failures: true}
+
+  - id: dry_contest
+    name: Dry run of the contest route
+    description: The contest route (slots_contest.yaml, direct, clockwise) with gripper open/close instead of the VLA. Mobility check of the layout before VLA runs.
+    controller: script
+    settings: {script_dry: true, script_variant: direct, time_limit_s: 480}

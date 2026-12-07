@@ -1,0 +1,5 @@
+# machine-specific settings (Pi address, motion enables): never committed
+configs/local.yaml
+logs/
+outputs/
+*.egg-info/

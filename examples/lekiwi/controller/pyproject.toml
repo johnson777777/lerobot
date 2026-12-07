@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lekiwi-control"
+version = "0.2.1"
+description = "LeKiwi contest controller: scripted route over seats on a ring, VLA pick/place, dashboard + CLI (paraflex sim and real robot)"
+readme = "README.md"
+requires-python = ">=3.10"
+# Kept minimal: inside the lerobot conda env install with `pip install -e examples/lekiwi/controller --no-deps`
+# (everything below is already there). The real robot needs `lerobot` (LeKiwiClient); SmolVLA needs lerobot + torch.
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "websockets>=12",
+    "pydantic>=2.5,<3",
+    "pyyaml>=6",
+    "numpy",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "httpx>=0.27", "anyio>=4"]
+# Environment `paraflex` (the teammate's MuJoCo scene in ../paraflex_sim); Pillow encodes JPEG frames.
+sim = ["mujoco>=4", "opencv-python-headless", "pillow"]  # the scene uses MuJoCo 4 syntax
+
+[project.scripts]
+lekiwi-control = "lekiwi_control.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lekiwi_control = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-m 'not slow'"
+markers = ["slow: runs the paraflex MuJoCo simulator (needs mujoco, cv2 and the scene assets)"]
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]

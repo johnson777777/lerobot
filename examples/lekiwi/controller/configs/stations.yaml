@@ -1,0 +1,3 @@
+# Named places for world-state beliefs. Seats live in configs/slots.yaml.
+stations:
+  - {id: centre, label: Centre of the ring, pose: null}

@@ -1,0 +1,20 @@
+# Copy to configs/local.yaml (gitignored) on the machine that drives the robot, and edit.
+# Deep-merged over default.yaml.
+
+# --- real robot -------------------------------------------------------------------------------
+real:
+  remote_ip: 192.0.2.1          # the Pi's address (example value: replace)
+  motion:
+    enabled: true               # allows arming; nothing moves until you press Arm (or run_mission --arm)
+    # dry run (gripper open/close at every seat):
+    gripper_enabled: true
+    gripper_range: [2, 60]      # closed, open (LeRobot 0-100); the real gripper rests at ~2
+    # VLA runs and arm poses (home / carry): every arm joint, step-limited
+    arm_enabled: false
+
+# --- seats --------------------------------------------------------------------------------------
+# paths: {slots: configs/slots_test.yaml}   # 10 seats on a 0.49 m ring, 36 deg apart (dry run)
+
+script:
+  order: [blue_marker, screw_1]  # start with two items; [] = every item of the seat table
+  # policy: smolvla               # real VLA (lerobot + GPU); default mock (paraflex only)

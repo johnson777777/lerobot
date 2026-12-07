@@ -1,0 +1,97 @@
+# Default configuration. Machine-specific settings (Pi address, enabling motion) go in
+# configs/local.yaml (gitignored, deep-merged over this file). See local.example.yaml.
+
+server:
+  host: 127.0.0.1          # localhost only; from the laptop use an SSH tunnel
+  port: 8000
+
+environment: dummy         # dummy (no robot) | paraflex (MuJoCo, teammate's scene) | real (LeKiwi)
+controller: human          # human (queue skills by hand) | script (missions in configs/missions.yaml)
+
+# Relative paths are resolved against examples/lekiwi/controller.
+paths:
+  skills: configs/skills.yaml
+  stations: configs/stations.yaml
+  missions: configs/missions.yaml
+  categories: configs/categories.yaml   # item category -> container, exact VLA instructions
+  slots: configs/slots.yaml             # seats on the ring (configs/slots_test.yaml for the dry run)
+  events_log: logs/events.jsonl
+  rollouts_log: logs/rollouts.jsonl     # one row per pick / place attempt
+
+mock:                      # generic mock skills (dummy environment)
+  min_duration_s: 2.0
+  max_duration_s: 4.0
+  progress_steps: 5
+
+# Software clamp on every base command before it reaches a backend. PLACEHOLDERS, not
+# measured limits; the real backend clamps tighter (real.motion).
+base_limits:
+  max_vx_m_s: 0.1
+  max_vy_m_s: 0.1
+  max_wz_deg_s: 30.0
+  max_ttl_ms: 500          # lekiwi_host watchdog is 500 ms
+
+logs:
+  memory_limit: 1000
+
+# Real LeKiwi through stock LeRobot 0.7 `lekiwi_host` on the Pi (LeKiwiClient). Read-only unless
+# real.motion.enabled AND armed on the dashboard in this session. remote_ip: configs/local.yaml.
+real:
+  remote_ip: null
+  port_zmq_cmd: 5555
+  port_zmq_observations: 5556
+  connect_timeout_s: 5
+  polling_timeout_ms: 15
+  polling_hz: 30           # host loop is capped at 30 Hz
+  stale_after_s: 1.0
+  cameras: [front, wrist]  # as the host is started in Note.md (both 640x480, no rotation)
+  stream: {max_fps: 10, jpeg_quality: 70, max_width: 640}
+  motion:
+    enabled: false         # true only in configs/local.yaml, for supervised tests
+    max_vx_m_s: 0.05       # creep limits (PLACEHOLDERS; scripts/real_base_creep_test.py)
+    max_vy_m_s: 0.05
+    max_wz_deg_s: 20.0
+    max_obs_age_s: 0.2     # <= odom_max_gap_s: longer gaps are not integrated into the odometry
+    gripper_enabled: false # dry run: gripper only, clamped to gripper_range
+    gripper_range: null    # e.g. [2, 60]
+    arm_enabled: false     # VLA runs / arm poses: every arm joint (step-limited)
+    arm_max_step_deg: 15.0
+  # true motion = scale x reported motion, per axis (scripts/real_base_creep_test.py prints the values to set)
+  odom_scale: {x: 1.0, y: 1.0, theta: 1.0}
+  odom_max_gap_s: 0.2      # a longer observation gap while moving = lost motion: the next command disarms
+  min_obs_rate_hz: 25      # arming refused below this (second client on the host, weak Wi-Fi)
+
+# Simulation: the teammate's MuJoCo port of the ParaFlex LeKiwi scene (../paraflex_sim).
+# Needs: mujoco, opencv-python(-headless), the scene assets (git lfs pull, see its README).
+paraflex:
+  scene: arena_final.yaml  # 1.8 x 1.8 m arena; objects are moved onto the seats of paths.slots
+  fps: 30
+  realtime: true
+  render_hz: 10
+  cameras: [front, wrist, overview]
+  seat_noise_m: 0.0
+  start_yaw_deg: 0.0
+
+# Base motion on the ring. PLACEHOLDERS to tune on the robot.
+circle:
+  start_heading_deg: 0.0
+  scan_wz_deg_s: 30.0
+  seat_yaw_tol_deg: 1.0
+  max_speed_m_s: 0.08
+  via_radius_m: 0.12       # direct route: back out to this radius before driving to the next seat
+  keep_in_radius_m: 0.6    # odometry fence around the start spot
+  control_hz: 10
+  detector: null           # "module:factory" of the detector (dashboard overlay only)
+  detector_args: {}
+
+task:
+  competition_mode: true   # false = Pass/Fail after every step (step-by-step)
+  time_limit_s: 600        # 10 minutes
+  max_skips: 1
+
+script:
+  order: []                # item seats in order; empty = seat-table order
+  pick_retries: 1
+  place_retries: 1
+  min_time_for_retry_s: 60
+  policy: mock             # mock (paraflex only) | smolvla

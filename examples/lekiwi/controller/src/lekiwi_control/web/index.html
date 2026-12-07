@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeKiwi Control</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header id="topbar">
+  <div id="env-badge" class="env-badge env-dummy" title="Environment">-</div>
+  <label class="tb-item">Env <select id="env-select" aria-label="Environment"></select></label>
+  <div class="tb-item" id="robot-conn" hidden>
+    <button id="robot-connect" type="button" title="Open read-only observation link to lekiwi_host">Connect</button>
+    <button id="robot-disconnect" type="button">Disconnect</button>
+    <button id="robot-arm" type="button" title="Allow base motion (and the gripper if real.motion.gripper_enabled) this session. Person at the power switch.">Arm</button>
+    <button id="robot-disarm" type="button" title="Stop sending commands">Disarm</button>
+  </div>
+  <label class="tb-item">Controller
+    <select id="controller-select"><option value="human">human</option><option value="script">script</option></select>
+  </label>
+  <div class="tb-item">Queue <span id="queue-state" class="chip">-</span></div>
+  <div class="tb-item">WS <span id="ws-state" class="chip chip-bad">connecting</span></div>
+  <div class="tb-item" id="robot-status">Robot: -</div>
+  <button id="stop-btn" class="stop-btn" type="button" title="Escape">STOP</button>
+</header>
+<div id="toasts" role="status" aria-live="polite"></div>
+<main id="grid">
+  <section class="panel" id="panel-actions"><h2>Actions</h2><div id="actions-note" class="note" hidden></div><div id="actions-body"></div></section>
+  <section class="panel" id="panel-queue"><h2>Queue</h2>
+    <div class="row" id="queue-controls">
+      <button id="q-run" type="button">Run</button><button id="q-pause" type="button">Pause</button>
+      <button id="q-resume" type="button">Resume</button><button id="q-clear" type="button">Clear pending</button>
+      <button id="q-retry" type="button">Retry</button><button id="q-skip" type="button">Skip</button>
+    </div>
+    <ol id="queue-list" class="queue"></ol>
+  </section>
+  <section class="panel attn" id="panel-operator" hidden><h2>Operator</h2><div id="operator-body"></div></section>
+  <section class="panel attn" id="panel-verify" hidden><h2>Verification</h2><div id="verify-body"></div></section>
+  <section class="panel" id="panel-mission"><h2>Mission</h2>
+    <div class="row"><select id="mission-select" aria-label="Mission"></select>
+      <button id="m-start" type="button">Start</button><button id="m-stop" type="button">Stop</button>
+      <label title="Script controller: automatic verification (sim ground truth in paraflex; on the real robot dry runs pass on the skill report). Off = human Pass/Fail (dev mode)."><input type="checkbox" id="m-competition" checked> competition mode</label></div>
+    <div id="mission-state" class="note"></div>
+    <div id="mission-details"></div>
+    <h3>Decisions</h3><ul id="decision-list" class="decisions"></ul>
+  </section>
+  <section class="panel" id="panel-world"><h2>World state</h2><div id="world-body"></div></section>
+  <section class="panel" id="panel-camera"><h2>Cameras</h2><div class="cams" id="cams"></div></section>
+  <section class="panel" id="panel-robot"><h2>Robot state</h2><div id="robot-body"></div></section>
+  <section class="panel wide" id="panel-logs"><h2>Logs</h2>
+    <div class="row"><label>Level <select id="log-filter"><option value="all">all</option><option value="info">info+</option><option value="warn">warn+</option><option value="error">error</option></select></label>
+      <button id="log-copy" type="button">Copy JSONL</button></div>
+    <div id="log-list" class="logs" tabindex="0"></div>
+  </section>
+  <details class="panel wide" id="panel-dev"><summary>Dev: failure injection (dummy / paraflex only)</summary>
+    <div class="row" id="dev-body">
+      <select id="dev-action" aria-label="Action"></select>
+      <select id="dev-mode" aria-label="Mode"><option>fail</option><option>timeout</option><option>none</option></select>
+      <button id="dev-apply" type="button">Apply to next execution</button>
+    </div>
+  </details>
+</main>
+<script src="./app.js"></script>
+</body>
+</html>

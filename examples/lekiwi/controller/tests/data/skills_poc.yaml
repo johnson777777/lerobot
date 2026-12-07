@@ -1,0 +1,147 @@
+# TEST FIXTURE ONLY (not used by the app): generic skills of the original proof of concept,
+# kept so the executor / queue / safety tests stay independent of the contest skills.
+skills:
+  - id: move_to_station
+    display_name: Move to station
+    description: Drive the base to a named station on the table. PoC - manual jog by the operator.
+    category: navigation
+    parameters:
+      type: object
+      properties:
+        station: {type: string, enum_from: stations}
+      required: [station]
+    preconditions: []
+    effects:
+      - {station: $station}
+    implementations: [mock, manual]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 30
+    verification: human
+
+  - id: adjust_base_position
+    display_name: Adjust base position
+    description: Manual fine alignment of the base before manipulation (deadman, exclusive ownership).
+    category: alignment
+    parameters: {type: object, properties: {}}
+    preconditions: []
+    effects: []
+    implementations: [manual, mock]
+    default_implementation: manual
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+
+  - id: pick_cube
+    display_name: Pick cube
+    description: Grasp the cube in front of the stationary base.
+    category: manipulation
+    parameters: {type: object, properties: {}}
+    preconditions:
+      - gripper_empty
+      - {at_station: cube}
+    effects:
+      - {holding: cube}
+    implementations: [mock, teleop, policy]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+    policy: {checkpoint: null}
+
+  - id: place_cube_in_basket
+    display_name: Place cube in basket
+    description: Place the held cube into the basket in front of the stationary base.
+    category: manipulation
+    parameters: {type: object, properties: {}}
+    preconditions:
+      - {holding: cube}
+      - {at_station: basket}
+    effects:
+      - {held_object: null}
+      - {object_state: {cube: in_basket}}
+    implementations: [mock, teleop, policy]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+    policy: {checkpoint: null}
+
+  - id: pick_tissue
+    display_name: Pick tissue
+    description: Grasp the tissue in front of the stationary base.
+    category: manipulation
+    parameters: {type: object, properties: {}}
+    preconditions:
+      - gripper_empty
+      - {at_station: tissue}
+    effects:
+      - {holding: tissue}
+    implementations: [mock, teleop, policy]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+    policy: {checkpoint: null}
+
+  - id: place_tissue_in_trash_bin
+    display_name: Place tissue in trash bin
+    description: Drop the held tissue into the trash bin.
+    category: manipulation
+    parameters: {type: object, properties: {}}
+    preconditions:
+      - {holding: tissue}
+      - {at_station: trash_bin}
+    effects:
+      - {held_object: null}
+      - {object_state: {tissue: in_trash_bin}}
+    implementations: [mock, teleop, policy]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+    policy: {checkpoint: null}
+
+  - id: pick_marker
+    display_name: Pick marker
+    description: Grasp the marker in front of the stationary base.
+    category: manipulation
+    parameters: {type: object, properties: {}}
+    preconditions:
+      - gripper_empty
+      - {at_station: marker}
+    effects:
+      - {holding: marker}
+    implementations: [mock, teleop, policy]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+    policy: {checkpoint: null}
+
+  - id: place_marker_in_tool_bin
+    display_name: Place marker in tool bin
+    description: Put the held marker into the tool bin.
+    category: manipulation
+    parameters: {type: object, properties: {}}
+    preconditions:
+      - {holding: marker}
+      - {at_station: tool_bin}
+    effects:
+      - {held_object: null}
+      - {object_state: {marker: in_tool_bin}}
+    implementations: [mock, teleop, policy]
+    default_implementation: mock
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: human
+    policy: {checkpoint: null}
+
+  # ---------------------------------------------------------------- v1 desk sorting
+  # (CONTRACTS.md skill catalog, DECISIONS 2026-12-05). Run by the task controller.
+  # implementation `classical` = rule-based navigation (lekiwi_control/navigation) that
+  # drives through the edge guard; needs a backend with perception (environment sim2d).
+  # `mock`: in sim2d, pick/place/carry_pose use the 2D world's probabilistic mock
+  # manipulation; elsewhere (dummy) every v1 skill behaves like the generic sleeping mock.
+  # verification `auto`: automatic in competition mode (sim2d: ground truth with
+  # configurable error rates), human Pass/Fail in dev mode and for human-queued items.

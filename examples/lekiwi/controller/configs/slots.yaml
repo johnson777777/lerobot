@@ -1,0 +1,32 @@
+# Seats on the ring for the script controller (missions scripted_* and dry_*).
+#
+# heading_deg: direction of the seat seen from the start spot, measured from the direction
+#              the robot faces at start (0), counter-clockwise positive (90 = to its left).
+# distance_m:  seat centre from the start spot (robot centre at start).
+# Items are visited in the order listed; each goes to the home seat of its category.
+# Homes farther out than items (team decision 2026-12-06).
+#
+# EVERY NUMBER IS A PLACEHOLDER: measure on the contest table (180 cm x 180 cm) and edit.
+# Check the robot's turning footprint (wheels + arm in carry pose) clears every seat.
+
+# Stopping distances (robot centre -> seat centre). From the teammate's analysis of the real grab
+# episodes of jjjff/lekiwi-all (paraflex_sim/arena.py TARGETS: median gripper point at the close of the
+# real grasps) and the Isaac place-ready pose of the containers.
+pick_standoff_m: 0.26    # items of a category not listed below
+place_standoff_m: 0.35   # containers (Isaac place-ready pose: box centre 0.28-0.40 m ahead)
+standoff_by_category:
+  screws: 0.246
+  markers: 0.262
+  tools: 0.277
+
+seats:
+  - {name: white_bin,         kind: home, home: white_bin,  heading_deg: 0,   distance_m: 0.50}
+  - {name: blue_marker,       kind: item, category: markers, label: blue marker,       heading_deg: 36,  distance_m: 0.38}
+  - {name: red_marker,        kind: item, category: markers, label: red marker,        heading_deg: 72,  distance_m: 0.38}
+  - {name: blue_box,          kind: home, home: blue_box,   heading_deg: 108, distance_m: 0.50}
+  - {name: tool_phillips,   kind: item, category: tools,   label: phillips screwdriver, heading_deg: 144, distance_m: 0.38}
+  - {name: tool_slotted, kind: item, category: tools,   label: slotted screwdriver, heading_deg: 180, distance_m: 0.38}
+  - {name: tool_cutter,        kind: item, category: tools,   label: box cutter,        heading_deg: 216, distance_m: 0.38}
+  - {name: green_box,         kind: home, home: green_box,  heading_deg: 252, distance_m: 0.50}
+  - {name: screw_1,           kind: item, category: screws,  label: screw,             heading_deg: 288, distance_m: 0.38}
+  - {name: screw_2,           kind: item, category: screws,  label: screw,             heading_deg: 324, distance_m: 0.38}

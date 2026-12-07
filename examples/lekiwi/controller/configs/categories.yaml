@@ -1,0 +1,47 @@
+# Item categories, their homes and the policy's instructions (contest task set, 2026-12-06).
+#
+#   Grab the screw          -> Place the screw in the green box
+#   Pick up the tool        -> Place the tool in the blue box
+#   Grasp the marker        -> Place the marker in the white bin
+#
+# The open-vocabulary detector names what it sees (prompt it with every label below);
+# this file maps the label to a category, and each category to its home.
+# `pick_instruction` / `place_instruction` are sent to the policy WORD FOR WORD: keep them
+# identical to the instructions the demos were recorded with (same text = same task).
+# Item LABELS are EXAMPLES until the team fixes the item set (open decision).
+# Home `heading_deg` / `distance_m`: optional fallback when the home is not detected:
+# odometry heading from the start pose (0 = the direction the robot faces at start,
+# + = counter-clockwise) and drive distance from the circle centre. null = detect only.
+
+default_category: null      # unknown labels are ignored
+
+categories:
+  screws:
+    labels: [screw, bolt, nut, washer]
+    pick_instruction: Grab the screw
+    place_instruction: Place the screw in the green box
+  tools:
+    labels: [screwdriver, box cutter, utility knife, wrench, pliers, hex key, tool]
+    pick_instruction: Pick up the tool
+    place_instruction: Place the tool in the blue box
+  markers:
+    labels: [marker, highlighter, whiteboard marker, felt pen]
+    pick_instruction: Grasp the marker
+    place_instruction: Place the marker in the white bin
+
+homes:
+  green_box:
+    category: screws
+    labels: [green box]
+    heading_deg: null
+    distance_m: null
+  blue_box:
+    category: tools
+    labels: [blue box]
+    heading_deg: null
+    distance_m: null
+  white_bin:
+    category: markers
+    labels: [white bin]
+    heading_deg: null
+    distance_m: null

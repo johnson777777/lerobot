@@ -1,0 +1,39 @@
+# Contest seat table (team decision 2026-12-07): mission `contest` (scripted_direct route, 8 min).
+# Use it with `--slots configs/slots_contest.yaml` or `paths: {slots: configs/slots_contest.yaml}`.
+#
+# 10 seats on one ring of radius 0.49 m, 36 deg apart, the ring tested on the real robot today.
+# heading 0 = the direction the robot faces at start; negative = clockwise (to the robot's right).
+# The robot visits the items clockwise, never back to the centre in between (only at the end):
+# each container sits inside its group, so the trip item -> container is one seat back, except the
+# box cutter (two seats, 72 deg: the largest turn of the route).
+#
+#      0  blue_marker      <- first item, straight ahead
+#    -36  WHITE_BIN
+#    -72  red_marker
+#   -108  tool_phillips
+#   -144  BLUE_BOX
+#   -180  tool_slotted
+#   -216  tool_cutter
+#   -252  screw_1
+#   -288  GREEN_BOX
+#   -324  screw_2          <- last item; drop it from script.order if 8 min is too short
+
+# Stopping distances (robot centre -> seat centre), as in slots.yaml.
+pick_standoff_m: 0.26
+place_standoff_m: 0.35
+standoff_by_category:
+  screws: 0.246
+  markers: 0.262
+  tools: 0.277
+
+seats:
+  - {name: blue_marker,   kind: item, category: markers, label: blue marker,          heading_deg: 0,    distance_m: 0.49}
+  - {name: white_bin,     kind: home, home: white_bin,                                heading_deg: -36,  distance_m: 0.49}
+  - {name: red_marker,    kind: item, category: markers, label: red marker,           heading_deg: -72,  distance_m: 0.49}
+  - {name: tool_phillips, kind: item, category: tools,   label: phillips screwdriver, heading_deg: -108, distance_m: 0.49}
+  - {name: blue_box,      kind: home, home: blue_box,                                 heading_deg: -144, distance_m: 0.49}
+  - {name: tool_slotted,  kind: item, category: tools,   label: slotted screwdriver,  heading_deg: -180, distance_m: 0.49}
+  - {name: tool_cutter,   kind: item, category: tools,   label: box cutter,           heading_deg: -216, distance_m: 0.49}
+  - {name: screw_1,       kind: item, category: screws,  label: screw,                heading_deg: -252, distance_m: 0.49}
+  - {name: green_box,     kind: home, home: green_box,                                heading_deg: -288, distance_m: 0.49}
+  - {name: screw_2,       kind: item, category: screws,  label: screw,                heading_deg: -324, distance_m: 0.49}
