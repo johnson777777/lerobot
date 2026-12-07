@@ -71,7 +71,7 @@ def test_enqueue_rejected_while_controller_script(sc: TestClient) -> None:
 
 def test_missions_listed_and_need_script_controller(sc: TestClient) -> None:
     assert {m["id"] for m in sc.get("/api/missions").json()} == {
-        "dry_centre", "dry_direct", "dry_contest", "scripted_centre", "scripted_direct", "contest"}
+        "dry_centre", "dry_direct", "dry_contest", "scripted_centre", "scripted_direct", "contest", "cap_sort"}
     assert sc.post("/api/mission/start", json={"mission_id": "nope"}).status_code == 400
     sc.post("/api/controller/select", json={"controller": "human"})
     assert sc.post("/api/mission/start", json={"mission_id": "dry_centre"}).status_code == 409

@@ -1,5 +1,6 @@
 """Base motion skills, implementation `classical`: `go_to_slot(seat)` (fixed seats,
-configs/slots.yaml) and `return_to_centre(mode, face_heading_deg)`. They drive through
+configs/slots.yaml), `return_to_centre(mode, face_heading_deg)`, and the CaP primitives
+`drive(distance_m)` (straight along the heading, by odometry) and `turn(angle_deg)` (in place, relative). They drive through
 `ctx.robot`, a live robot port (ParaFlex sim, or the armed real backend)."""
 
 from __future__ import annotations
@@ -8,7 +9,7 @@ import math
 from typing import Any
 
 from ..core.registry import SkillSpec
-from ..navigation.motion import NavError, back_out, return_to_centre
+from ..navigation.motion import NavError, back_out, drive_straight, return_to_centre, turn_to
 from ..navigation.slots import reach_seat
 from . import SkillSettings
 from .base import SkillContext, SkillError
@@ -42,6 +43,18 @@ class MotionSkill:
                                        float(parameters.get("refine_deg") or 0.0))
                 if backed is not None:
                     out["back_out"] = backed
+            elif self.kind == "drive":
+                d = float(parameters["distance_m"])
+                p0 = port.latest()
+                p = await drive_straight(port, d, cfg.max_speed_m_s if d > 0 else cfg.back_speed_m_s)
+                out = {"distance_m": d, "travelled_m": round(math.hypot(p.odom.x - p0.odom.x, p.odom.y - p0.odom.y), 3),
+                       "pose": _pose(p)}
+            elif self.kind == "turn":
+                a = float(parameters["angle_deg"])
+                p0 = port.latest()
+                # an explicit turn is a correction (e.g. centring a target): the tight tolerance, not the 3 deg scan one
+                p = await turn_to(port, p0.odom.yaw + math.radians(a), cfg, cfg.seat_yaw_tol_deg)
+                out = {"angle_deg": a, "pose": _pose(p)}
             else:
                 face = parameters.get("face_heading_deg")
                 out = await return_to_centre(port, cfg, None if face is None else math.radians(face),
@@ -52,6 +65,18 @@ class MotionSkill:
             raise SkillError(f"command rejected: {exc}") from exc
         ctx.report_progress(1.0, f"{ctx.action_id}: done")
         return {"implementation": "classical", **out}
+
+
+def _pose(p: Any) -> dict[str, float]:
+    return {"x_m": round(p.odom.x, 3), "y_m": round(p.odom.y, 3), "yaw_deg": round(math.degrees(p.odom.yaw), 1)}
+
+
+def drive_classical(settings: SkillSettings, spec: SkillSpec) -> MotionSkill:
+    return MotionSkill("drive")
+
+
+def turn_classical(settings: SkillSettings, spec: SkillSpec) -> MotionSkill:
+    return MotionSkill("turn")
 
 
 def return_to_centre_classical(settings: SkillSettings, spec: SkillSpec) -> MotionSkill:

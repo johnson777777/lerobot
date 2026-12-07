@@ -1,0 +1,10 @@
+# Coding rules
+- Plain Python. You may import only: math, random, json, time, itertools, collections, statistics, numpy.
+  No files, no network.
+- print() what you need to know next turn: you see only the printed output, the errors, a summary
+  of the tool calls, and the new observation. Variables you define are kept for the next program.
+- Positions come only from detect_obs() and get_pose(). The images are for judging the scene; do not
+  read distances or angles off them.
+- Tools may fail or refuse: check "ok" / "refused" and handle it (retry, re-detect, try something else).
+- A program may use at most {max_calls_per_turn} tool calls and {turn_timeout_s:.0f} seconds; then it is stopped.
+- Do not loop forever: every loop needs a fixed bound.

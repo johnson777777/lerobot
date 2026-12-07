@@ -9,8 +9,9 @@ carries it to its container, runs the VLA place, and returns to the centre. Same
 |---|---|
 | `dry_centre` / `dry_direct` | Mobility test: the route with gripper open/close instead of the VLA. No arm poses, no retries, no success checks. |
 | `scripted_centre` / `scripted_direct` | Full run: arm home -> VLA pick -> arm carry -> container -> VLA place, with retries. `centre`: back to the centre after every subtask; `direct`: straight on. |
+| `cap_sort` (controller `cap`) | Code-as-policy: a language model writes one short program per turn with `move_forward`, `rotate`, `detect_obs`, `inference_vla` (6 exact sentences, guarded) and memory. `docs/CAP.md`. Milestone 1: scripted model, oracle detector in dummy / paraflex. |
 
-Docs: `docs/HIGH_LEVEL_CONTROLLER.md` (requirements, route, stop rule), `docs/SAFETY.md`,
+Docs: `docs/HIGH_LEVEL_CONTROLLER.md` (requirements, route, stop rule), `docs/CAP.md` (code-as-policy), `docs/SAFETY.md`,
 `docs/REAL_BACKEND.md` (LeKiwi client, motion gates), `docs/DECISIONS.md`.
 
 ## Install (conda, the lerobot env)
@@ -43,6 +44,12 @@ attached if the gripper gets close enough. It tests the controller, **not** the 
 real robot. `competition mode` on = ground-truth verification of every step; off = you press
 Pass/Fail after every step. `POST /api/sim/reset` puts the objects back.
 
+Code-as-policy, offline with scripted replies (`docs/CAP.md` for an OpenRouter model):
+
+```bash
+python scripts/run_mission.py --env paraflex --mission cap_sort --llm fake --replies configs/cap/fake_replies_example.yaml
+```
+
 ## Real robot
 
 1. On the Pi (as in the team's `Note.md`): `python -m lerobot.robots.lekiwi.lekiwi_host --robot.id=<id> --host.connection_time_s=3600 --robot.cameras=...`
@@ -68,6 +75,7 @@ configs/   default.yaml, skills.yaml, missions.yaml, slots.yaml (seats), slots_t
 scripts/   run_mission.py (CLI), probe_real.py (read-only check), real_base_creep_test.py
 src/lekiwi_control/
   controllers/script_controller.py   the route
+  controllers/cap_controller.py      code-as-policy turn loop (cap/: tools + API doc, sandbox, LLM, prompts, memory)
   skills/        go_to_slot / return_to_centre (navigation/), arm_pose, gripper, pick / place (vla.py, smolvla.py)
   backends/      dummy, paraflex (+ paraflex_tools: mock VLA, verifier), real (LeKiwi client, gates)
   core/          config, executor queue, registry, runtime, events

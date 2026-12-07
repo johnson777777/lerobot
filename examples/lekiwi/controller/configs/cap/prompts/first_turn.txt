@@ -1,0 +1,5 @@
+The run has started. The robot is at the start spot, heading 0, arm folded, gripper empty.
+
+{observation}
+
+Write the first program (one subtask).

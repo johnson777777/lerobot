@@ -10,6 +10,10 @@
     # contest route (clockwise, no return to the centre, 8 min); dry_contest = same route without the VLA
     python scripts/run_mission.py --env paraflex --mission contest --slots configs/slots_contest.yaml
 
+    # code-as-policy: scripted replies (offline, free) or an OpenRouter model (paid; key in $OPENROUTER_API_KEY)
+    python scripts/run_mission.py --env paraflex --mission cap_sort --llm fake --replies configs/cap/fake_replies_example.yaml
+    python scripts/run_mission.py --env paraflex --mission cap_sort --llm openrouter --model <openrouter-model-id>
+
 Real robot: needs configs/local.yaml (real.remote_ip, real.motion.enabled: true, and for the dry run
 real.motion.gripper_enabled + gripper_range; for VLA runs real.motion.arm_enabled), lekiwi_host running
 on the Pi, and `--arm` (asks you to type ARM). Ctrl+C stops the base and disarms.
@@ -36,11 +40,17 @@ from lekiwi_control.core.runtime import Runtime  # noqa: E402
 def parse() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--env", choices=["paraflex", "real", "dummy"], default="paraflex")
-    ap.add_argument("--mission", required=True, choices=["dry_centre", "dry_direct", "dry_contest", "scripted_centre", "scripted_direct", "contest"])
+    ap.add_argument("--mission", required=True, choices=["dry_centre", "dry_direct", "dry_contest", "scripted_centre",
+                                                            "scripted_direct", "contest", "cap_sort"])
     ap.add_argument("--config", default=str(ROOT / "configs" / "default.yaml"))
     ap.add_argument("--slots", help="seat table (default paths.slots, configs/slots.yaml)")
     ap.add_argument("--items", help="comma-separated item seats in order (default script.order / the seat table)")
     ap.add_argument("--policy", choices=["mock", "smolvla"], help="override script.policy")
+    ap.add_argument("--llm", choices=["fake", "openrouter"], help="cap_sort: override cap.llm.provider")
+    ap.add_argument("--model", help="cap_sort: OpenRouter model id (cap.llm.model)")
+    ap.add_argument("--replies", help="cap_sort with --llm fake: YAML list of scripted replies")
+    ap.add_argument("--detector", choices=["oracle", "service"], help="cap_sort: detect_obs source (cap.detector.source)")
+    ap.add_argument("--detector-url", help="cap_sort: detector service URL (cap.detector.url)")
     ap.add_argument("--step", action="store_true", help="step-by-step: answer Pass/Fail after every step")
     ap.add_argument("--video", help="write an mp4 (paraflex: overview camera, real: front camera)")
     ap.add_argument("--camera", help="camera(s) for --video, comma-separated, e.g. front,wrist: one mp4 each "
@@ -87,7 +97,15 @@ class Video:
 
 
 async def main(a: argparse.Namespace) -> int:
-    over: dict = {"environment": "dummy", "controller": "script"}
+    cap = a.mission == "cap_sort"
+    over: dict = {"environment": "dummy", "controller": "cap" if cap else "script"}
+    llm = {k: v for k, v in (("provider", a.llm), ("model", a.model),
+                             ("fake_replies", str(Path(a.replies).resolve()) if a.replies else None)) if v}
+    if llm:
+        over["cap"] = {"llm": llm}
+    det = {k: v for k, v in (("source", a.detector), ("url", a.detector_url)) if v}
+    if det:
+        over.setdefault("cap", {})["detector"] = det
     if a.slots:
         over.setdefault("paths", {})["slots"] = a.slots
     if a.items:
@@ -140,7 +158,20 @@ async def main(a: argparse.Namespace) -> int:
         rt.start_mission(a.mission, competition=not a.step)
         print(f"mission {a.mission} started ({'step-by-step' if a.step else 'competition mode'}); Ctrl+C stops")
         seen: dict[str, str] = {}
-        while rt.script_controller.active:
+        owner = rt.cap_controller if cap else rt.script_controller
+        shown = 0
+        while owner.active:
+            if cap:
+                for t in rt.cap_controller.transcript[shown:]:
+                    if "stdout" not in t and t["decision"] == "continue":
+                        break  # program still running
+                    shown += 1
+                    print(f"--- turn {t['turn']}: {t['decision']}")
+                    if t.get("code"):
+                        print("\n".join("    | " + ln for ln in t["code"].splitlines()))
+                    for key in ("stdout", "stderr"):
+                        if t.get(key):
+                            print(f"    {key}: " + t[key].rstrip().replace("\n", "\n            "))
             for it in rt.executor.queue_view()["items"]:
                 st = it["status"]
                 if seen.get(it["item_id"]) == st:
@@ -157,10 +188,13 @@ async def main(a: argparse.Namespace) -> int:
                     ans = await asyncio.to_thread(input, f"    {it['action_id']} done - pass? [Y/n] ")
                     rt.executor.verify(it["execution_id"], not ans.strip().lower().startswith("n"), "CLI operator")
             await asyncio.sleep(0.1)
-        m = rt.script_controller.mission
+        m = owner.mission
         d = m.details or {}
-        print(f"mission {m.state}: " + json.dumps({k: d.get(k) for k in
-              ("sorted", "skips", "given_up", "retries", "pick_attempts", "place_attempts", "elapsed_s", "end_reason")}))
+        keys = (("sorted", "turn", "picks", "places", "refusals", "tool_calls", "program_errors", "llm")
+                if cap else ("sorted", "skips", "given_up", "retries", "pick_attempts", "place_attempts"))
+        print(f"mission {m.state}: " + json.dumps({k: d.get(k) for k in (*keys, "elapsed_s", "end_reason")}))
+        if d.get("error"):
+            print(f"error: {d['error']}")
         return 0 if m.state == "completed" else 1
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("\nstopping")

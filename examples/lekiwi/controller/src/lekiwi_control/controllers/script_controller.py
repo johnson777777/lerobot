@@ -59,6 +59,8 @@ class Item:
 
 
 class ScriptController:
+    SOURCE = "script_controller"   # queue item source (the executor auto-verifies controller steps)
+
     def __init__(self, executor: Executor, bus: EventBus, missions: list[TaskMissionSpec], settings: TaskConfig,
                  session: Callable[[], ScriptSession], halt: Callable[[str], Awaitable[None]],
                  rollouts: RolloutLog) -> None:
@@ -186,7 +188,7 @@ class ScriptController:
         mission.last_decision = entry
         self.bus.decision(entry)
         item = self.executor.enqueue(action_id, params, implementation=self._implementation(action_id),
-                                     source="script_controller", rationale=f"{node}: {rationale}")
+                                     source=self.SOURCE, rationale=f"{node}: {rationale}")
         if self.executor.state in ("idle", "completed", "stopped"):
             self.executor.run()
         waiter = asyncio.ensure_future(self.executor.wait_terminal(item.item_id))

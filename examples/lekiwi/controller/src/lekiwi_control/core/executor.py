@@ -437,7 +437,7 @@ class Executor:
             self.command_owner = None  # execution phase over; no motor commands while verifying
             ended = utcnow()
             item.progress = 1.0
-            verifier = self.auto_verifier if item.source == "script_controller" else None
+            verifier = self.auto_verifier if item.source in ("script_controller", "cap_controller") else None
             item.status = "AWAITING_VERIFICATION"
             item.message = "automatic verification" if verifier else "awaiting human verification"
             item.result = ActionResult(

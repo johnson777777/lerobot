@@ -36,3 +36,9 @@ missions:
     description: The contest route (slots_contest.yaml, direct, clockwise) with gripper open/close instead of the VLA. Mobility check of the layout before VLA runs.
     controller: script
     settings: {script_dry: true, script_variant: direct, time_limit_s: 480}
+
+  - id: cap_sort
+    name: Code-as-policy - sort every item
+    description: A language model writes one short program per turn (move_forward, rotate, detect_obs, inference_vla with the 6 exact sentences, memory). Ends when every item is placed, at the time limit, at cap.max_turns, or when the model replies FINISH. LLM from cap.llm (fake = scripted replies). docs/CAP.md.
+    controller: cap
+    settings: {}

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeKiwi CaP replays</title>
+<link rel="stylesheet" href="./style.css">
+<style>
+  body{overflow-y:auto}
+  #rp-top{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:8px 12px;background:var(--panel);border-bottom:2px solid var(--border)}
+  #rp-top a{color:var(--accent);text-decoration:none;font-weight:600}
+  #run-select{min-width:420px;max-width:100%}
+  #rp-time{font-family:var(--mono);min-width:150px}
+  #rp-bar{padding:8px 12px 0;background:var(--panel);border-bottom:1px solid var(--border)}
+  #seek{width:100%;margin:0}
+  #lanes{position:relative;height:26px;margin:2px 0 8px;cursor:pointer;background:var(--neutralbg);border-radius:4px}
+  #lanes .seg{position:absolute;top:0;height:13px;border-radius:2px}
+  #lanes .seg.model{background:var(--muted);opacity:.45}
+  #lanes .seg.prog{background:var(--info);opacity:.75}
+  #lanes .seg.prog.err{background:var(--bad)}
+  #lanes .mark{position:absolute;top:14px;width:3px;height:12px;border-radius:1px}
+  #lanes .mark.ok{background:var(--ok)}#lanes .mark.bad{background:var(--bad)}#lanes .mark.ref{background:var(--warn)}
+  #lanes .head{position:absolute;top:-2px;width:2px;height:30px;background:var(--fg)}
+  #rp-main{display:grid;grid-template-columns:minmax(360px,1.15fr) minmax(380px,1fr);gap:12px;padding:12px;align-items:start}
+  @media (max-width:1000px){#rp-main{grid-template-columns:1fr}}
+  .camgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .cam{position:relative;background:#000;border-radius:6px;overflow:hidden;aspect-ratio:4/3}
+  .cam.big{grid-column:1/-1}
+  .cam img,.cam canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  .cam .lbl{position:absolute;left:6px;top:4px;color:#fff;font-size:12px;font-weight:700;text-shadow:0 0 3px #000;z-index:2}
+  .cam .none{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9ca3af;font-size:13px;text-align:center;padding:10px}
+  #det-list{font-family:var(--mono);font-size:12px;margin-top:6px}
+  #det-list .stale{opacity:.5}
+  #turns{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
+  #turns button{min-height:26px;padding:2px 8px;font-size:12px}
+  #turns button.cur{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+  #turns button.err{border-color:var(--bad)}
+  #phase{margin-bottom:6px}
+  .reason{white-space:pre-wrap;font-size:13px;color:var(--muted);max-height:120px;overflow:auto;border-left:3px solid var(--border);padding-left:8px;margin:4px 0 8px}
+  pre.code{font-family:var(--mono);font-size:12px;line-height:1.45;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:6px 0;margin:0;max-height:38vh;overflow:auto;counter-reset:ln}
+  pre.code .l{display:block;padding:0 8px 0 0;white-space:pre}
+  pre.code .l::before{counter-increment:ln;content:counter(ln);display:inline-block;width:34px;margin-right:8px;text-align:right;color:var(--muted);opacity:.7}
+  pre.code .l.hit{background:var(--infobg)}
+  .kw{color:var(--purple);font-weight:600}.str{color:var(--ok)}.com{color:var(--muted);font-style:italic}.fn{color:var(--info);font-weight:600}.num{color:var(--warn)}
+  ol#calls{list-style:none;margin:0;padding:0;max-height:26vh;overflow:auto;font-family:var(--mono);font-size:12px}
+  ol#calls li{padding:2px 6px;border-left:4px solid transparent;border-bottom:1px solid var(--border);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+  ol#calls li.future{opacity:.4}
+  ol#calls li.run{border-left-color:var(--info);background:var(--infobg)}
+  ol#calls li.okc{border-left-color:var(--ok)}ol#calls li.badc{border-left-color:var(--bad)}
+  ol#calls li .t{color:var(--muted);margin-right:6px}
+  pre.out{font-family:var(--mono);font-size:12px;white-space:pre-wrap;max-height:22vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:6px 8px;margin:0}
+  pre.out.err{color:var(--bad)}
+  #summary td{padding:1px 8px 1px 0}
+  kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--border);border-radius:3px;padding:0 4px}
+</style>
+</head>
+<body>
+<header id="rp-top">
+  <a href="/">&larr; Dashboard</a>
+  <strong>CaP replays</strong>
+  <label class="tb-item">Run <select id="run-select" aria-label="Run"></select></label>
+  <button id="reload" type="button" title="Reload the run list">&#x21bb;</button>
+  <button id="play" type="button" class="primary" title="Space">Play</button>
+  <label class="tb-item">Speed <select id="speed"><option>0.5</option><option selected>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>x</label>
+  <span id="rp-time">-</span>
+  <span class="note"><kbd>Space</kbd> play &nbsp;<kbd>&larr;</kbd><kbd>&rarr;</kbd> 2 s &nbsp;<kbd>[</kbd><kbd>]</kbd> turn &nbsp;<kbd>,</kbd><kbd>.</kbd> tool call</span>
+</header>
+<div id="rp-bar">
+  <input id="seek" type="range" min="0" max="1" step="0.05" value="0" aria-label="Time">
+  <div id="lanes" title="grey: model thinking, blue: program running (red: it raised an error); marks: VLA ok (green) / failed (red) / refused (amber)"></div>
+</div>
+<main id="rp-main">
+  <section class="panel">
+    <h2>Cameras</h2>
+    <div class="camgrid">
+      <div class="cam big" id="cam-front"><span class="lbl">front (detections of the last detect_obs)</span><img alt=""><canvas></canvas></div>
+      <div class="cam" id="cam-wrist"><span class="lbl">wrist</span><img alt=""></div>
+      <div class="cam" id="cam-overview"><span class="lbl">overview (sim)</span><img alt=""></div>
+    </div>
+    <div id="det-list"></div>
+    <h3>Run</h3>
+    <table id="summary"></table>
+  </section>
+  <section class="panel">
+    <h2>Program</h2>
+    <div id="turns"></div>
+    <div id="phase" class="note"></div>
+    <div class="reason" id="reason"></div>
+    <pre class="code" id="code"></pre>
+    <h3>Tool calls</h3>
+    <ol id="calls"></ol>
+    <h3>Printed output</h3>
+    <pre class="out" id="out"></pre>
+  </section>
+</main>
+<script src="./replay.js"></script>
+</body>
+</html>

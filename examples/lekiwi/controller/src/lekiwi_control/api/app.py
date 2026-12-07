@@ -19,6 +19,7 @@ from ..core.config import AppConfig, load_config
 from ..core.errors import Conflict, ControlError, InvalidInput, NotFound, Unavailable
 from ..core.jpeg import JpegEncoder, default_jpeg_encoder
 from ..core.runtime import Runtime
+from . import replays as replay_store
 from ..core.schemas import (
     BaseCommandRequest,
     ControllerSelect,
@@ -296,6 +297,26 @@ def create_app(
     @app.get("/api/rollouts")
     async def rollouts(limit: int = Query(200, ge=1, le=5000)) -> list[dict[str, Any]]:
         return rt.rollouts.rows[-limit:]
+
+    # -------------------------------------------------------------- replays (CaP runs, web/replay.html)
+    def cap_log_dir() -> Path:
+        d = cfg.cap.log_dir
+        if d is None:
+            raise NotFound("CaP run logs are off (cap.log_dir: null)")
+        return d if Path(d).is_absolute() else cfg.root / d
+
+    @app.get("/api/replays")
+    async def replays() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(replay_store.list_runs, cap_log_dir())
+
+    @app.get("/api/replays/{run_id}")
+    async def replay(run_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(replay_store.load_run, cap_log_dir(), run_id)
+
+    @app.get("/api/replays/{run_id}/frames/{camera}/{n}.jpg", include_in_schema=False)
+    async def replay_frame(run_id: str, camera: str, n: int) -> Response:
+        return FileResponse(replay_store.frame_path(cap_log_dir(), run_id, camera, n), media_type="image/jpeg",
+                            headers={"Cache-Control": "max-age=86400, immutable"})
 
     @app.post("/api/dev/inject")
     async def inject(body: InjectRequest) -> dict[str, str]:

@@ -13,7 +13,7 @@ EXPECTED = {  # tests/data/skills_poc.yaml (test fixture)
     "move_to_station", "adjust_base_position", "pick_cube", "place_cube_in_basket",
     "pick_tissue", "place_tissue_in_trash_bin", "pick_marker", "place_marker_in_tool_bin",
 }
-CONTEST = {"go_to_slot", "return_to_centre", "arm_pose", "gripper", "pick", "place"}  # configs/skills.yaml
+CONTEST = {"go_to_slot", "return_to_centre", "drive", "turn", "arm_pose", "gripper", "pick", "place"}  # configs/skills.yaml
 
 
 def test_contest_registry(tmp_path) -> None:

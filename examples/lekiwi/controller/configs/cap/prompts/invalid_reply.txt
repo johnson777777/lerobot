@@ -1,0 +1,4 @@
+Your last reply could not be used: {problem}. Nothing ran.
+Reply with CONTINUE and one ```python block, or FINISH.
+
+{observation}

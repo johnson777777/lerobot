@@ -3,7 +3,8 @@
 Environments: `dummy` (no robot, timed mock skills), `paraflex` (the teammate's MuJoCo scene,
 examples/lekiwi/paraflex_sim) and `real` (LeKiwi through lekiwi_host; read-only unless
 `real.motion.enabled` AND armed on the dashboard). Controllers: `human` (queue skills by hand)
-and `script` (missions in configs/missions.yaml).
+`script` (missions in configs/missions.yaml) and `cap` (code-as-policy: a language model writes
+the programs, controllers/cap_controller.py, docs/CAP.md).
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from ..backends.base import RobotBackend, clamp_base_command
 from ..backends.dummy import DummyBackend
 from ..backends.paraflex import ParaflexBackend, paraflex_unavailable_reason
 from ..backends.real import ClientFactory, ReadOnlyError, RealLeKiwiBackend, real_unavailable_reason
+from ..cap.llm import build_llm
+from ..controllers.cap_controller import CapController
 from ..controllers.script_controller import ScriptController, ScriptSession
 from ..geometry2d import Pose2
 from ..navigation.live_port import LiveCirclePort, LiveCircleState
@@ -36,7 +39,7 @@ from .world_state import WorldStateStore
 
 log = logging.getLogger(__name__)
 
-CONTROLLER_MODES = ("human", "script")
+CONTROLLER_MODES = ("human", "script", "cap")
 
 
 class _CentreView:
@@ -64,7 +67,7 @@ class Runtime:
         if reason is not None:
             raise ValueError(f"environment {config.environment!r} is not available: {reason}")
         if config.controller not in CONTROLLER_MODES:
-            raise ValueError(f"unknown controller {config.controller!r} (human | script)")
+            raise ValueError(f"unknown controller {config.controller!r} (human | script | cap)")
         self.environment: str = config.environment
         self.controller_mode: ControllerMode = config.controller  # type: ignore[assignment]
         self.registry = Registry.load(config.resolve(config.paths.skills), config.resolve(config.paths.stations))
@@ -86,10 +89,25 @@ class Runtime:
                                  ports=self._skill_ports)
         rollouts_path = config.resolve(config.paths.rollouts_log) if config.paths.rollouts_log else None
         self.rollouts = RolloutLog(rollouts_path)
-        self.script_controller = ScriptController(self.executor, self.bus, missions, config.task,
-                                                  self._script_session, self.stop, self.rollouts)
-        sc = self.script_controller
-        sc.slots, sc.script, sc.circle, sc.categories = self.slots, config.script, config.circle, self.categories
+        self.script_controller = ScriptController(self.executor, self.bus, [m for m in missions if m.controller == "script"],
+                                                  config.task, self._script_session, self.stop, self.rollouts)
+        self.cap_controller = CapController(self.executor, self.bus, [m for m in missions if m.controller == "cap"],
+                                            config.task, self._script_session, self.stop, self.rollouts)
+        for sc in (self.script_controller, self.cap_controller):
+            sc.slots, sc.script, sc.circle, sc.categories = self.slots, config.script, config.circle, self.categories
+        # the code-writing model: tests replace `cap_llm_factory` with a scripted one
+        self.cap_llm_factory: Any = lambda: build_llm(config.cap.llm, config.root)
+        cc = self.cap_controller
+        cc.cap, cc.root = config.cap, config.root
+        cc.llm_factory = lambda: self.cap_llm_factory()
+        # the vision model of detect_obs_vlm / ask_vision (None: those tools raise ToolError); tests replace it
+        self.cap_vision_factory: Any = lambda: _vision_llm(config)
+        cc.vision_factory = lambda: self.cap_vision_factory()
+        cc.world_factory, cc.frame_source = self._cap_world, self._cap_frame
+        cc.frame_timed, cc.clock = self._cap_frame_timed, self._cap_clock
+        from .jpeg import default_jpeg_encoder  # noqa: PLC0415
+
+        cc.jpeg = default_jpeg_encoder()[0]
         self._live_states: dict[str, LiveCircleState] = {}
         self._detector: Any = None
         self._vla: tuple[Any, Any] | None = None  # (key, provider)
@@ -248,6 +266,41 @@ class Runtime:
             return ScriptSession(view=port, clock=lambda: b.sim_t, verifier=v.verify, environment=env, truth=b)
         return ScriptSession(view=port, clock=port.clock, verifier=None, environment=env)
 
+    def _cap_world(self, env: str) -> Any:
+        """Ground truth for the CaP oracle detector: the paraflex scene; None elsewhere (dummy builds its own)."""
+        if env == "paraflex":
+            from ..cap.world import ParaflexCapWorld  # noqa: PLC0415
+
+            return ParaflexCapWorld(self.paraflex_backend(), self.slots)
+        return None
+
+    def _cap_frame_timed(self, camera: str) -> tuple[Any, float] | None:
+        """(latest RGB frame of `camera`, its arrival time on the backend clock), or None."""
+        if self.environment not in OBSERVED_ENVIRONMENTS or camera not in self.camera_names():
+            return None
+        b = self.observed_backend(self.environment)
+        return b.latest_frame(camera) if b.is_open else None
+
+    def _cap_clock(self) -> float:
+        """The clock frame times are stamped with (backend clock; monotonic by default)."""
+        if self.environment in OBSERVED_ENVIRONMENTS:
+            b = self.observed_backend(self.environment)
+            now = getattr(b, "now", None)
+            if now is not None:
+                return float(now())
+            clock = getattr(b, "_clock", None)
+            if clock is not None:
+                return float(clock())
+        return time.monotonic()
+
+    def _cap_frame(self, camera: str) -> Any:
+        """Latest RGB frame of `camera` for the CaP prompt, or None."""
+        if self.environment not in OBSERVED_ENVIRONMENTS or camera not in self.camera_names():
+            return None
+        b = self.observed_backend(self.environment)
+        got = b.latest_frame(camera) if b.is_open else None
+        return got[0] if got else None
+
     # ---------------------------------------------------------------- cameras
     def camera_names(self) -> list[str]:
         if self.environment == "real":
@@ -297,10 +350,10 @@ class Runtime:
 
     @property
     def busy(self) -> bool:
-        return self.executor.busy or self.script_controller.active
+        return self.executor.busy or self.script_controller.active or self.cap_controller.active
 
     def missions(self) -> list[dict[str, str]]:
-        return [m.summary() for m in self.script_controller.missions.values()]
+        return [m.summary() for c in (self.script_controller, self.cap_controller) for m in c.missions.values()]
 
     # --------------------------------------------------------------- commands
     def enqueue_human(self, action_id: str, parameters: dict[str, Any], implementation: str | None) -> Any:
@@ -310,6 +363,7 @@ class Runtime:
 
     async def stop(self, reason: str = "stop requested") -> None:
         self.script_controller.stop(reason)
+        self.cap_controller.stop(reason)
         self.executor.stop(reason)
         await self.backend.stop()
         if self.real_armed:
@@ -427,18 +481,30 @@ class Runtime:
         self.bus.changed()
 
     def start_mission(self, mission_id: str, competition: bool | None = None) -> dict[str, Any]:
-        if mission_id not in self.script_controller.missions:
+        owner = next((c for c in (self.script_controller, self.cap_controller) if mission_id in c.missions), None)
+        if owner is None:
             raise InvalidInput(f"unknown mission {mission_id!r}")
-        if self.controller_mode != "script":
-            raise Conflict(f"mission {mission_id!r} needs controller 'script'")
+        want = owner.missions[mission_id].controller
+        if self.controller_mode != want:
+            raise Conflict(f"mission {mission_id!r} needs controller '{want}'")
         if self.busy:
             raise Conflict("busy: an item is running or a mission is active")
         self.executor.clear()
         self.world.reset(self.environment)
-        self._mission_owner = self.script_controller
-        return self.script_controller.start(mission_id, competition).model_dump(mode="json")
+        self._mission_owner = owner
+        return owner.start(mission_id, competition).model_dump(mode="json")
 
     def inject(self, action_id: str, mode: str) -> None:
         if self.environment not in ("dummy", "paraflex"):
             raise Conflict("fault injection is available only in the dummy and paraflex environments")
         self.executor.inject(action_id, mode)
+
+
+def _vision_llm(config: AppConfig) -> Any:
+    """The vision model for detect_obs_vlm / ask_vision: cap.llm's OpenRouter client with cap.vision's model
+    and token limit; None offline (provider fake) or when disabled, so those tools raise ToolError."""
+    v, llm = config.cap.vision, config.cap.llm
+    if not v.enabled or llm.provider != "openrouter":
+        return None
+    return build_llm(llm.model_copy(update={"model": v.model or llm.model, "max_tokens": v.max_tokens,
+                                            "temperature": 0.0}), config.root)

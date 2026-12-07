@@ -1,0 +1,1 @@
+a LeKiwi mobile manipulator: a three-wheel omnidirectional base with a 5-DOF SO-101 arm and gripper, a front camera and a wrist camera

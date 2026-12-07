@@ -17,11 +17,12 @@
     <button id="robot-disarm" type="button" title="Stop sending commands">Disarm</button>
   </div>
   <label class="tb-item">Controller
-    <select id="controller-select"><option value="human">human</option><option value="script">script</option></select>
+    <select id="controller-select"><option value="human">human</option><option value="script">script</option><option value="cap">cap</option></select>
   </label>
   <div class="tb-item">Queue <span id="queue-state" class="chip">-</span></div>
   <div class="tb-item">WS <span id="ws-state" class="chip chip-bad">connecting</span></div>
   <div class="tb-item" id="robot-status">Robot: -</div>
+  <a class="tb-item" href="./replay.html" title="Replay CaP runs: cameras, detections, code">Replays</a>
   <button id="stop-btn" class="stop-btn" type="button" title="Escape">STOP</button>
 </header>
 <div id="toasts" role="status" aria-live="polite"></div>

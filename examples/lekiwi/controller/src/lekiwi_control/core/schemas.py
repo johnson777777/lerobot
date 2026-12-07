@@ -8,10 +8,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 Environment = Literal["dummy", "paraflex", "real"]
-ControllerMode = Literal["human", "script"]
+ControllerMode = Literal["human", "script", "cap"]
 # classical = rule-based code that commands the base itself (navigation skills; needs perception)
 Implementation = Literal["mock", "teleop", "manual", "policy", "classical"]
-Source = Literal["human", "script_controller"]
+Source = Literal["human", "script_controller", "cap_controller"]
 Category = Literal["navigation", "alignment", "manipulation"]
 ItemStatus = Literal[
     "PENDING",
@@ -97,7 +97,7 @@ class TaskMissionSpec(BaseModel):
     id: str
     name: str
     description: str = ""
-    controller: Literal["script"] = "script"
+    controller: Literal["script", "cap"] = "script"
     settings: dict[str, Any] = Field(default_factory=dict)
 
     def summary(self) -> dict[str, str]:

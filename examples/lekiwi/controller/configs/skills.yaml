@@ -43,6 +43,38 @@ skills:
     timeout_s: 90
     verification: auto
 
+  - id: drive
+    display_name: Drive straight
+    description: Drive distance_m along the current heading by odometry (negative = back up, at circle.back_speed_m_s), then stop. Keep-in circle applies. CaP move_forward().
+    category: navigation
+    parameters:
+      type: object
+      required: [distance_m]
+      properties:
+        distance_m: {type: number, minimum: -1.0, maximum: 2.0}
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.circle:drive_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 60
+    verification: auto
+
+  - id: turn
+    display_name: Turn in place
+    description: Turn angle_deg in place relative to the current heading (+ = counter-clockwise), by odometry. CaP rotate().
+    category: navigation
+    parameters:
+      type: object
+      required: [angle_deg]
+      properties:
+        angle_deg: {type: number, minimum: -180, maximum: 180}
+    implementations: [mock, classical]
+    default_implementation: classical
+    handlers: {classical: "lekiwi_control.skills.circle:turn_classical"}
+    environments: [dummy, paraflex, real]
+    timeout_s: 40
+    verification: auto
+
   - id: arm_pose
     display_name: Arm pose
     description: Move the arm to a named pose (script.poses - home before every VLA call, carry after) and wait until reached. gripper - pose (the pose's value), hold (keep the observed value), open, close. Base held at zero.

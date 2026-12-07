@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -262,6 +262,133 @@ class TaskConfig(BaseModel):
     keep_queue_items: int = Field(60, ge=10)     # older finished queue items are pruned
 
 
+class CapLlmConfig(BaseModel):
+    """The code-writing model. `fake` = a scripted reply list (tests, no network); `openrouter` =
+    OpenAI-compatible chat API at openrouter.ai. The key is read from the environment variable
+    `api_key_env` or the file `api_key_file` (configs/local.yaml only, never committed)."""
+
+    provider: str = Field("fake", pattern="^(fake|openrouter)$")
+    model: str | None = None              # OpenRouter model id; set in configs/local.yaml
+    base_url: str = "https://openrouter.ai/api/v1"
+    api_key_env: str = "OPENROUTER_API_KEY"
+    api_key_file: Path | None = None
+    temperature: float = Field(0.2, ge=0, le=2)
+    max_tokens: int = Field(2000, ge=64)
+    timeout_s: float = Field(90.0, gt=0)
+    fake_replies: Path | None = None      # provider fake: YAML list of replies (strings)
+
+
+class CapGuardConfig(BaseModel):
+    """inference_vla() checks before the VLA runs (DESIGN values, tune on the robot): the target
+    detection must be within these of bearing 0 and of the category's standoff (configs/slots.yaml)."""
+
+    bearing_tol_deg: float = Field(6.0, gt=0)
+    distance_tol_m: float = Field(0.05, gt=0)
+    # The target is usually out of view at the stopping distance (front camera blind below ~0.35 m): the check
+    # uses the last sighting, carried along by odometry, if at most this much driving / turning happened since.
+    max_track_m: float = Field(0.6, gt=0)
+    max_track_deg: float = Field(90.0, gt=0)
+
+
+class CapOracleConfig(BaseModel):
+    """Ground-truth detector for dummy / paraflex (cap/world.py): object positions projected through
+    perception.camera_model.CameraModel. Object sizes are SIM STAND-INS, not measurements; small
+    or far objects drop out by the camera model's minimum box size and `max_range_m`."""
+
+    max_range_m: float = Field(1.6, gt=0)
+    distance_noise_m: float = Field(0.0, ge=0)
+    bearing_noise_deg: float = Field(0.0, ge=0)
+    seed: int = 0
+    size_by_category: dict[str, tuple[float, float]] = Field(default_factory=lambda: {
+        "screws": (0.006, 0.012), "markers": (0.008, 0.014), "tools": (0.015, 0.025)})  # (radius, height) m
+    container_size: tuple[float, float] = (0.08, 0.08)
+    min_box_px: float = Field(4.0, ge=0)          # smaller boxes are not detected
+    box_noise_px: float = Field(0.0, ge=0)        # Gaussian noise on every box edge (pixels)
+
+
+class CapCameraConfig(BaseModel):
+    """The REAL front camera for detect_obs() distances (cap/geometry.py). UNKNOWN until measured by the
+    team: put the values in configs/local.yaml. Robot frame: x forward, y left, z up from the floor,
+    origin = robot centre. Focal length: fx_px (calibration) or hfov_deg."""
+
+    width: int | None = None          # pixels of the frames the detector gets
+    height: int | None = None
+    hfov_deg: float | None = None
+    fx_px: float | None = None
+    fy_px: float | None = None
+    cx_px: float | None = None
+    cy_px: float | None = None
+    mount_x_m: float | None = None    # lens ahead of the robot centre
+    mount_y_m: float = 0.0            # lens left of the centre line
+    mount_z_m: float | None = None    # lens above the floor
+    pitch_down_deg: float | None = None
+    yaw_deg: float = 0.0
+
+
+class CapDetectorConfig(BaseModel):
+    """Where detect_obs() gets its boxes. oracle: sim / dummy ground truth (no images). service: the YOLO
+    detector service (scripts/detector_service.py) on the newest front frame; its address goes in
+    configs/local.yaml (usually an SSH tunnel to the GPU host)."""
+
+    source: Literal["oracle", "service"] = "oracle"
+    url: str | None = None
+    timeout_s: float = Field(5.0, gt=0)
+    conf: float = Field(0.35, ge=0.0, le=1.0)
+    xnms_iou: float = Field(0.5, ge=0.0, le=1.0)     # overlapping boxes of different labels: keep the best
+    # Freshness: after any robot motion (drive, turn, arm), wait for a frame taken at least `settle_s` after the
+    # motion ended; with no motion since the last detection, return that detection again (no new call).
+    settle_s: float = Field(0.3, ge=0.0)
+    frame_timeout_s: float = Field(3.0, gt=0)
+
+
+class CapVisionConfig(BaseModel):
+    """detect_obs_vlm() / ask_vision(): a vision model (OpenRouter) on a camera image, only when the agent
+    calls them (cap/vision.py). Paid per call."""
+
+    enabled: bool = True
+    model: str | None = None          # None: cap.llm.model
+    max_calls_per_run: int = Field(20, ge=0)
+    max_tokens: int = Field(1500, gt=0)
+    image_max_width: int = Field(640, gt=0)
+
+
+class CapRecordConfig(BaseModel):
+    """Camera recording for the dashboard's replay page (/replay.html): JPEG frames in
+    <log_dir>/<run_id>/frames/<camera>/, indexed in <log_dir>/<run_id>/frames.jsonl."""
+
+    fps: float = Field(4.0, ge=0)            # 0 = off
+    cameras: list[str] = Field(default_factory=lambda: ["front", "wrist", "overview"])   # missing ones are skipped
+    max_width: int = Field(480, ge=64)
+    quality: int = Field(70, ge=10, le=95)
+
+
+class CapConfig(BaseModel):
+    """Code-as-policy controller (docs/CAP.md). Each turn the model writes one short Python program
+    that calls the tools in cap/tools.py; the program runs, and its output is the next turn's input."""
+
+    prompts_dir: Path = Path("configs/cap/prompts")
+    task: str = "sort_items"                 # prompts/tasks/<task>/
+    llm: CapLlmConfig = Field(default_factory=CapLlmConfig)
+    max_turns: int = Field(40, ge=1)
+    history_turns: int = Field(4, ge=1)      # earlier turns kept in the chat (images only on the latest)
+    turn_timeout_s: float = Field(150.0, gt=0)   # one program, wall clock
+    max_calls_per_turn: int = Field(60, ge=1)    # tool calls per program (approach_and_* use up to ~30)
+    approach_blind_leg_m: float = Field(0.45, gt=0)   # approach_and_*: longest last leg driven blind
+    approach_search_step_deg: float = Field(40.0, gt=0, le=90)
+    max_forward_m: float = Field(1.0, gt=0)      # move_forward() per call
+    max_backward_m: float = Field(0.30, gt=0)
+    max_rotate_deg: float = Field(180.0, gt=0, le=180)
+    send_images: bool = True                 # front + wrist frames each turn (when the backend has them)
+    image_max_width: int = Field(512, ge=64)
+    guard: CapGuardConfig = Field(default_factory=CapGuardConfig)
+    oracle: CapOracleConfig = Field(default_factory=CapOracleConfig)
+    camera: CapCameraConfig = Field(default_factory=CapCameraConfig)
+    vision: CapVisionConfig = Field(default_factory=CapVisionConfig)
+    detector: CapDetectorConfig = Field(default_factory=CapDetectorConfig)
+    log_dir: Path | None = Path("logs/cap")  # one JSONL per run: prompts (text), replies, code, output
+    record: CapRecordConfig = Field(default_factory=CapRecordConfig)
+
+
 class AppConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     environment: str = "dummy"
@@ -276,6 +403,7 @@ class AppConfig(BaseModel):
     circle: CircleConfig = Field(default_factory=CircleConfig)
     task: TaskConfig = Field(default_factory=TaskConfig)
     script: ScriptConfig = Field(default_factory=ScriptConfig)
+    cap: CapConfig = Field(default_factory=CapConfig)
     root: Path = PACKAGE_ROOT  # base for relative paths
 
     def resolve(self, path: Path) -> Path:

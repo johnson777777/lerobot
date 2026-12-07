@@ -95,3 +95,15 @@ script:
   place_retries: 1
   min_time_for_retry_s: 60
   policy: mock             # mock (paraflex only) | smolvla
+
+cap:                       # code-as-policy controller (docs/CAP.md); LLM in configs/local.yaml (cap.llm)
+  camera:                  # REAL front camera for detect_obs() distances (cap/geometry.py)
+    # From ../paraflex_sim/configs/scene.yaml `cameras.front` (team, 2026-12-03): fitted to the real base.mp4.
+    width: 640
+    height: 480
+    fx_px: 467.0           # measured in the real base.mp4 (IQR 459-470); the sim uses 460 (70 deg horizontal FOV)
+    mount_x_m: 0.13        # lens ahead of the robot centre: CAD (lekiwi.usd)
+    mount_z_m: 0.068       # lens centre above the floor: measured by the team 2026-12-03
+    pitch_down_deg: -9.4   # NEGATIVE = tilted UP: 9.4 deg measured in base.mp4 (CAD mount: 10 deg up)
+    # Consequence: the floor is visible only from ~0.35 m ahead of the robot centre; items at their stopping
+    # distance (0.25-0.28 m) are below the image (detect_obs doc, odometry-tracked VLA check).

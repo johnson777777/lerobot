@@ -138,7 +138,7 @@ function renderActionsEnabled() {
   const note = $('actions-note');
   note.hidden = !mock;
   note.className = 'note warnbox';
-  note.textContent = mock ? 'Controller is "' + ctl + '": the ' + 'script controller' + ' owns the queue. Switch to "human" to add actions manually.' : '';
+  note.textContent = mock ? 'Controller is "' + ctl + '": the ' + (ctl === 'cap' ? 'CaP controller' : 'script controller') + ' owns the queue. Switch to "human" to add actions manually.' : '';
   for (const fs of document.querySelectorAll('#actions-body fieldset')) fs.disabled = !!mock;
 }
 
@@ -161,7 +161,7 @@ function renderQueue() {
         el('button', { type: 'button', text: '↓', title: 'Move down', 'aria-label': 'Move down', disabled: pi === pendingIdx.length - 1, onclick: () => post('/api/queue/' + it.item_id + '/move', { index: pi + 1 }) }),
         el('button', { type: 'button', text: 'Remove', onclick: () => post('/api/queue/' + it.item_id + '/remove') })));
     }
-    const src = it.source === 'script_controller' ? 'script controller' : (it.source || 'human');
+    const src = it.source === 'script_controller' ? 'script controller' : it.source === 'cap_controller' ? 'CaP controller' : (it.source || 'human');
     const meta = el('div', { class: 'qmeta' }, 'impl: ' + it.implementation + ' | source: ' + src + (it.rationale ? ' | rationale: ' + it.rationale : ''));
     const li = el('li', { class: 'qitem s-' + it.status }, head, meta);
     if (it.status === 'RUNNING' || it.status === 'AWAITING_OPERATOR' || it.progress > 0)

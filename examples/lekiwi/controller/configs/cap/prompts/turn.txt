@@ -1,0 +1,16 @@
+Turn {turn}: your last program ran.
+
+Printed output:
+```
+{stdout}
+```
+Errors:
+```
+{stderr}
+```
+Tool calls ({n_calls}):
+{tool_log}
+
+{observation}
+
+Write the next program (one subtask), or FINISH.
