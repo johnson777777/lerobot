@@ -262,6 +262,7 @@ def test_rotated_camera_model_matches_the_rotated_image(sim):
     from vision import rotate_camera  # noqa: PLC0415
 
     cam = FrontCamera(sim)
+    cam.cx, cam.cy = cam.cx + 17.0, cam.cy + 28.0  # off-centre, as the calibrated cameras of the Isaac scene
     pts = np.array([[0.0, 0.6, -cam.root_z], [0.2, 0.9, -cam.root_z], [-0.1, 0.5, -cam.root_z]])
     u, v = cam.project(pts).T
     img = np.zeros((cam.h, cam.w), bool)
@@ -274,3 +275,5 @@ def test_rotated_camera_model_matches_the_rotated_image(sim):
         assert all(
             r[int(y), int(x)] or r[int(y) - 1 : int(y) + 2, int(x) - 1 : int(x) + 2].any() for x, y in q
         )
+        back = np.array([c.floor_point(x, y) for x, y in q])  # and back onto the floor
+        assert np.abs(back - pts[:, :2]).max() < 1e-6

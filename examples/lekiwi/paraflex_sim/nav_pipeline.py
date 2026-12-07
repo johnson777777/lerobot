@@ -35,11 +35,20 @@ import cv2
 import mujoco
 import numpy as np
 from arena import TARGETS, footprints, pairing, sample_arena_layout
-from nav_box import FPS, TRAVEL_POSE, Controller, FrontCamera, rel_pose
+from isaac_client import IsaacSim
+from nav_box import (
+    ARM_KEYS_DS,
+    ARM_RAMP_S,
+    FPS,
+    TRAVEL_POSE,
+    Controller,
+    FrontCamera,
+    rel_pose,
+    robot_contacts,
+)
 from nav_object import (
     EpisodeIO,
     OracleEstimator,
-    Segmenter,
     WallSearch,
     _heights,
     class_size,
@@ -244,24 +253,234 @@ def move_base(
         io.tick({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, label)
 
 
-def run_pipeline(
-    sim, cam, owl: OwlSam, layout: dict, oid: str, container: str, a, video: Path | None, seed: int = 0
+def wrist_camera(sim) -> FrontCamera:
+    """The wrist camera as a fixed camera of the base, for the arm pose the sim is in now."""
+    return sim.camera_model("wrist") if hasattr(sim, "camera_model") else WristCamera(sim)
+
+
+def own_pixels(sim, cam: str) -> np.ndarray:
+    """The robot's own pixels in `cam` now."""
+    if hasattr(sim, "robot_mask"):  # isaac_client.IsaacSim
+        return sim.robot_mask(cam)
+    robot_contacts(sim)  # sets sim._robot_bodies
+    seg = sim.segment(cam)
+    robot_geoms = [g for g in range(sim.model.ngeom) if sim.model.geom_bodyid[g] in sim._robot_bodies]
+    m = (seg[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & np.isin(seg[..., 0], robot_geoms)
+    return m | (seg[..., 1] == int(mujoco.mjtObj.mjOBJ_SKIN))  # the fins
+
+
+def turn_base(io: EpisodeIO, deg: float, odo_error: float, label: str, max_s: float = 8.0) -> None:
+    """Turn the base in place by `deg` (ccw) on odometry; then let it settle."""
+    done = 0.0
+    for _ in range(round(max_s * FPS)):
+        err = deg - done
+        if abs(err) < 0.5:
+            break
+        w = float(np.clip(2.0 * err, -30.0, 30.0))
+        w = math.copysign(max(abs(w), 4.0), w)
+        io.tick({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": w}, label)
+        done += io.odometry(odo_error)[2] / FPS
+    for _ in range(round(0.4 * FPS)):
+        io.tick({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, label)
+
+
+def run_skill(
+    sim, io: EpisodeIO, overview, kind: str, oid: str, container: str, done_of, max_s: float
 ) -> dict:
+    """The server's scripted skill to its end: done_of(r) True, or `failed`, or max_s. Its steps count no contacts
+    (the gripper touches the object; the package's judge checks the scene)."""
+    r = {"phase": "failed", "log": []}
+    begin = sim.skill_begin(kind, oid, container)
+    if begin.get("ok"):
+        for i in range(round(max_s * FPS)):
+            r = sim.skill_step()
+            io.steps += 1
+            if overview is not None:
+                overview(f"{'4:GRAB' if kind == 'grab' else '6:PLACE'} {r['phase']}")
+            if r["phase"] == "failed" or done_of(r, i):
+                break
+    else:
+        r["log"] = begin.get("log", [])
+    return {
+        k: r.get(k) for k in ("phase", "t", "grab_ok", "success", "why", "detail", "log", "grip_pct", "debug")
+    }
+
+
+def pick_and_place(
+    sim,
+    io,
+    owl,
+    a,
+    oid,
+    container,
+    layout,
+    rest,
+    stop1,
+    dr,
+    overview,
+    capture,
+    advance,
+    new_track,
+    cidx,
+    oidx,
+) -> dict:
+    """Stages 4-6 after the robot stopped at the object (arm at rest): the package's scripted grab; back to where
+    stage 1 stopped on odometry, the arm folded with the object held, and in to the container's place-ready stop on
+    the front camera (the container's `aim`); the arm to rest and the package's scripted place."""
+    out = {"success": False, "reason": None}
+    t0 = io.steps
+    # ---------------------------------------------------------------- stage 4: grab
+    after = [None]
+
+    def grab_done(r, i):
+        if r["phase"] == "done" and after[0] is None:
+            after[0] = i
+        return after[0] is not None and (r["grab_ok"] or i - after[0] > FPS)
+
+    sim.reset_contacts()
+    vla = getattr(a, "_vla", None)
+    cat = TARGETS[oid]["category"]
+    if vla is not None and "grab" in a.vla_stages:  # the policy until the object is held at rest
+        g = vla.run(
+            sim, io, overview, "grab", oid, container, cat, lambda r, i: r["grab_ok"], a.vla_max_s, FPS
+        )
+    else:
+        g = run_skill(sim, io, overview, "grab", oid, container, grab_done, 20.0)
+    out["grab"] = g
+    if not g["grab_ok"]:
+        out["reason"] = "grab_failed" if g["phase"] != "failed" else "grab_no_plan"
+        return out
+    # ---------------------------------------------------------------- stage 5: to the container, the object held
+    sim.reset_contacts(carry=oid)
+    before = set(io.contacts)
+    hold = {GRIPPER_KEY: float(g["grip_pct"])}
+    q0 = np.asarray(sim.state_vector()[:5], float)
+    carry = np.array(TRAVEL_POSE)
+    n = round(ARM_RAMP_S * FPS)
+    for i in range(n + round(0.2 * FPS)):
+        q = q0 + min(1.0, (i + 1) / n) * (carry - q0)
+        io.tick(
+            {
+                **dict(zip(ARM_KEYS_DS, q.tolist(), strict=True)),
+                **hold,
+                "x.vel": 0.0,
+                "y.vel": 0.0,
+                "theta.vel": 0.0,
+            },
+            "5:FOLD",
+        )
+    dth = math.degrees(math.remainder(stop1[2] - dr[2], math.tau))
+    turn_base(io, dth, a.odo_error, "5:TURN")
+    d, th = stop1[:2] - dr[:2], dr[2]
+    fwd = float(d @ np.array([-math.sin(th), math.cos(th)]))
+    right = float(d @ np.array([math.cos(th), math.sin(th)]))
+    move_base(io, fwd, right, a.odo_error, "5:BACK", max_s=15.0)
+    out["back"] = {"forward": round(fwd, 3), "right": round(right, 3), "turn_deg": round(dth, 1)}
+    cspec = TARGETS[container]
+    robot_px = own_pixels(sim, "front")  # the robot and the held object's shadow at the carry pose
+    cam = sim.camera_model("front")
+    est = OracleEstimator(cam, None, container, class_size(sim, container), robot_px)
+    last_box = [None]
+
+    def container_estimate(rgb, det, dth):
+        cb = container_box(det, cidx, a.container_threshold, last_box[0], oidx)
+        if cb is None:
+            est.yaw_gate.turn(dth)
+            return None, [], None
+        last_box[0] = cb[0]
+        mask = owl.masks(rgb, cb[0][None])[0]
+        e = est.from_mask(rgb, mask, valid_mask(det, robot_px, mask), dth)
+        return e, [cb[0]], mask
+
+    ctrl = Controller(
+        alpha=0.4, stable_frames=a.period + 2, goal_forward=cspec["aim"], standoff=cspec["standoff"]
+    )
+    odo, s0 = np.zeros(3), io.steps
+    track = new_track()
+    while io.steps - s0 < round(40 * FPS) and ctrl.phase != "DONE":
+        if (io.steps - s0) % a.period == 0 and ctrl.phase not in ("FINAL", "DONE"):
+            capture(container_estimate, f"5:{container}")
+        odo = advance(
+            ctrl(track.get() if ctrl.phase not in ("FINAL", "DONE") else None, odo), f"5:{ctrl.phase}"
+        )
+    jc = judge(sim, cam, layout, container)
+    out["stage5"] = {
+        "done": ctrl.phase == "DONE",
+        "time_s": round((io.steps - s0) / FPS, 2),
+        "final": {k: round(float(jc[k]), 4) for k in ("forward", "right", "yaw_deg")},
+        "in_region": bool(jc["in_region"]),
+        "contacts": sorted(set(io.contacts) - before),
+    }
+    if ctrl.phase != "DONE":
+        out["reason"] = "stage5_not_reached"
+        return out
+    q0 = np.asarray(sim.state_vector()[:5], float)
+    for i in range(n + round(0.3 * FPS)):
+        q = q0 + min(1.0, (i + 1) / n) * (np.asarray(rest) - q0)
+        io.tick(
+            {
+                **dict(zip(ARM_KEYS_DS, q.tolist(), strict=True)),
+                **hold,
+                "x.vel": 0.0,
+                "y.vel": 0.0,
+                "theta.vel": 0.0,
+            },
+            "5:UNFOLD",
+        )
+    for _ in range(
+        round(0.7 * FPS)
+    ):  # the base settles before the place (the judge allows 5 mm of base shift)
+        io.tick({**hold, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, "5:SETTLE")
+    # ---------------------------------------------------------------- stage 6: place
+    after[0] = None
+
+    def place_done(r, i):
+        if r["phase"] == "done" and after[0] is None:
+            after[0] = i
+        return r["success"] or (after[0] is not None and i - after[0] > 1.5 * FPS)
+
+    if vla is not None and "place" in a.vla_stages:
+        pl = vla.run(
+            sim, io, overview, "place", oid, container, cat, lambda r, i: r["success"], a.vla_max_s, FPS
+        )
+    else:
+        pl = run_skill(sim, io, overview, "place", oid, container, place_done, 25.0)
+    out["place"] = pl
+    out["success"] = bool(pl["success"] and not out["stage5"]["contacts"])
+    out["reason"] = (
+        "ok"
+        if out["success"]
+        else ("contact_stage5" if out["stage5"]["contacts"] else f"place:{pl['why'] or pl['phase']}")
+    )
+    out["time_s"] = round((io.steps - t0) / FPS, 2)
+    return out
+
+
+def run_pipeline(
+    sim,
+    cam,
+    owl: OwlSam,
+    layout: dict,
+    oid: str,
+    container: str,
+    a,
+    video: Path | None,
+    seed: int = 0,
+    reset: bool = True,
+) -> dict:
+    """One episode. reset False (--demo): go on from where the last task left the robot (arm at rest, facing a
+    container at its place-ready stop)."""
     t0 = time.time()
-    sim.reset(layout=layout["objects"], robot_pose=layout["robot"], settle_s=0.2)
+    if reset:
+        sim.reset(layout=layout["objects"], robot_pose=layout["robot"], settle_s=0.2)
+    else:
+        sim.reset_contacts()
     rest = sim.state_vector()[:5].copy()
-    wcam = WristCamera(sim)
+    wcam = wrist_camera(sim)
     if a.wrist_fovy_model:  # calibration error: the model's lens, not the rendered one
         wcam.f = (wcam.h / 2) / math.tan(math.radians(a.wrist_fovy_model) / 2)
-    if not hasattr(sim, "_segmenter"):
-        sim._segmenter = Segmenter(sim)
-    seg = sim._segmenter
     if not hasattr(sim, "_wrist_self"):  # the robot in the wrist image at rest: a fixed image region
-        ws = sim.segment("wrist")
-        robot_geoms = [g for g in range(sim.model.ngeom) if sim.model.geom_bodyid[g] in sim._robot_bodies]
-        m = (ws[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & np.isin(ws[..., 0], robot_geoms)
-        m |= ws[..., 1] == int(mujoco.mjtObj.mjOBJ_SKIN)  # the fins
-        sim._wrist_self = cv2.dilate(m.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+        sim._wrist_self = cv2.dilate(own_pixels(sim, "wrist").astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     spec, cspec = TARGETS[oid], TARGETS[container]
     pair = pairing(sim.cfg)
     lo_len, hi_len, h_obj = group_sizes(sim, pair["groups"][container])
@@ -281,26 +500,38 @@ def run_pipeline(
             overview(label)
 
         io.tick = tick_and_record
+    dr = np.zeros(
+        3
+    )  # odometry pose since the start: x right, y forward of the start heading (m), heading (rad, ccw)
+    tick_io = io.tick
+
+    def tick_dead_reckoning(cmd: dict, label: str) -> None:
+        tick_io(cmd, label)
+        o, th = io.odometry(a.odo_error), dr[2]
+        dr[:2] += (
+            o[0] * np.array([-math.sin(th), math.cos(th)]) + o[1] * np.array([-math.cos(th), -math.sin(th)])
+        ) / FPS
+        dr[2] += math.radians(o[2]) / FPS
+
+    io.tick = tick_dead_reckoning
+    if not reset:  # back off the container before the arm folds and the base turns to search
+        move_base(io, -0.25, 0.0, a.odo_error, "0:BACK_OFF", max_s=8.0)
     travel = np.array(LOOK_POSE if a.look_pose else TRAVEL_POSE)
     rest_grip = float(sim.state_vector()[5])
     if a.look_pose:
         io.tick({GRIPPER_KEY: LOOK_GRIPPER, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, "OPEN")
     io.arm_ramp(rest, travel, "FOLD")
-    robot_px = (
-        seg() == Segmenter.ROBOT
+    robot_px = own_pixels(
+        sim, "front"
     )  # the robot in the front image at the travel pose: a fixed image region
     look = None
     if a.look_pose:
         # the wrist camera as a fixed camera of the base, calibrated once at the commanded pose (here: the sim's
         # pose after the fold), its image turned upright; the jaws: a fixed image region
-        turns = upright_turns(WristCamera(sim))
-        ws = sim.segment("wrist")
-        robot_geoms = [g for g in range(sim.model.ngeom) if sim.model.geom_bodyid[g] in sim._robot_bodies]
-        jaw = (ws[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & np.isin(ws[..., 0], robot_geoms)
-        jaw |= ws[..., 1] == int(mujoco.mjtObj.mjOBJ_SKIN)
-        jaw = cv2.dilate(jaw.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+        turns = upright_turns(wrist_camera(sim))
+        jaw = cv2.dilate(own_pixels(sim, "wrist").astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         look = {
-            "cam": rotate_camera(WristCamera(sim), turns),
+            "cam": rotate_camera(wrist_camera(sim), turns),
             "turns": turns,
             "px": np.ascontiguousarray(np.rot90(jaw, turns)),
             "joint_err": [0.0] * 5,
@@ -336,6 +567,12 @@ def run_pipeline(
             pending.append((io.steps + a.latency, est, track.pose.copy()))
         return est
 
+    def new_track() -> Track:
+        nonlocal track
+        track = Track(lost_s=a.lost_s)
+        pending.clear()
+        return track
+
     def advance(cmd: dict, label: str) -> np.ndarray:
         io.tick(cmd, label)
         odo = io.odometry(a.odo_error)
@@ -370,6 +607,7 @@ def run_pipeline(
             ctrl(track.get() if ctrl.phase not in ("FINAL", "DONE") else None, odo), f"1:{ctrl.phase}"
         )
     stage1 = {"done": ctrl.phase == "DONE", "time_s": round((io.steps - steps0) / FPS, 2)}
+    stop1 = dr.copy()  # where stage 1 stopped: the container straight ahead at its stand-off
     j1 = judge(
         sim, cam, layout, container
     )  # the stop of stage 1 is the stand-off: container ahead at `standoff`
@@ -546,11 +784,31 @@ def run_pipeline(
             expect = np.array([right - off[1], fwd - off[0]])
         if probed and not any(w["found"] for w in wrist):
             move_base(io, -probed, 0.0, a.odo_error, "3:RETURN")  # never seen: back to where stage 2 stopped
+    j = judge(sim, cam, layout, oid, class_level=True)
+    success = bool(j["in_region"] and not io.contacts and done2)
+    pp = None
+    if a.pick_place and done2:
+        pp = pick_and_place(
+            sim,
+            io,
+            owl,
+            a,
+            j["object"],  # the object the robot stopped at (either screw counts)
+            container,
+            layout,
+            rest,
+            stop1,
+            dr,
+            overview,
+            capture,
+            advance,
+            new_track,
+            cidx,
+            oidx,
+        )
     per.close()
     if overview is not None:
         overview.close()
-    j = judge(sim, cam, layout, oid, class_level=True)
-    success = bool(j["in_region"] and not io.contacts and done2)
     if success:
         reason = "ok"
     elif io.contacts:
@@ -589,6 +847,7 @@ def run_pipeline(
             "stage2_boxes": box_cap,
         },
         "look": None if look is None else {"turns": look["turns"], "joint_err": look["joint_err"]},
+        "pick_place": pp,
         "time_s": round((io.steps - steps0) / FPS, 2),
         "wall_s": round(time.time() - t0, 1),
         "start": layout["robot"],
@@ -648,6 +907,9 @@ def main() -> None:
     )
     ap.add_argument("--resume", action="store_true", help="Keep the episodes of --output, run the others.")
     ap.add_argument(
+        "--isaac", metavar="HOST:PORT", help="The world from isaac_server.py (Isaac Sim), not MuJoCo."
+    )
+    ap.add_argument(
         "--front-pitch-err",
         type=float,
         default=0.0,
@@ -671,6 +933,33 @@ def main() -> None:
         help="With --look-pose: deg, sigma of a per-episode error of each arm joint at LOOK_POSE (the camera model "
         "stays the one of the exact pose).",
     )
+    ap.add_argument(
+        "--pick-place",
+        action="store_true",
+        help="With --isaac: after the stop, the package's scripted grab, back to the container and its scripted place.",
+    )
+    ap.add_argument(
+        "--vla",
+        metavar="REPO@SUBDIR|PATH",
+        help="With --pick-place: the grab and the place by this LeRobot policy (task strings of jjjff/lekiwi-all), not "
+        "the package's scripts, e.g. Maxwell-HSU/lekiwi-final-smolvla-real@checkpoint-040000.",
+    )
+    ap.add_argument("--vla-max-s", type=float, default=25.0, help="Longest grab or place by the policy (s).")
+    ap.add_argument(
+        "--vla-stages",
+        nargs="+",
+        default=["grab", "place"],
+        choices=["grab", "place"],
+        help="Which of the two the policy does (the other by the package's script).",
+    )
+    ap.add_argument(
+        "--vla-base", action="store_true", help="Pass the policy's base velocities on (else zero)."
+    )
+    ap.add_argument(
+        "--demo",
+        action="store_true",
+        help="With --pick-place: --episodes demos, each one layout with the targets done one after the other, no reset.",
+    )
     ap.add_argument("--video-dir", type=Path)
     ap.add_argument(
         "--video-overview",
@@ -679,29 +968,50 @@ def main() -> None:
     )
     ap.add_argument("--output", type=Path)
     a = ap.parse_args()
+    if a.pick_place and not a.isaac:
+        ap.error("--pick-place needs --isaac (the scripted grab and place run in isaac_server.py)")
+    if a.vla and not a.pick_place:
+        ap.error("--vla needs --pick-place")
+    if a.demo and not a.pick_place:
+        ap.error("--demo needs --pick-place")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", force=True)
     rng = np.random.default_rng(a.seed)
     prompts = [p for ps in CONTAINER_PROMPTS.values() for p in ps] + SMALL_PROMPTS
     owl = OwlSam(prompts)
+    if a.vla:
+        from vla_skill import VLASkill  # noqa: PLC0415  (needs lerobot in the pipeline's env)
+
+        a._vla = VLASkill(a.vla, base=a.vla_base)
     results = []
     if a.resume and a.output and a.output.exists():
         results = json.loads(a.output.read_text())["episodes"]
     done = {(r["target"], r["episode"]) for r in results}
     cams = ("front", "wrist", "overview") if a.video_overview else ("front", "wrist")
-    with ParaFlexLeKiwiSim(a.config, cameras=cams) as sim:
-        cam = FrontCamera(sim)
+    with ParaFlexLeKiwiSim(a.config, cameras=() if a.isaac else cams) as mj:
+        # --isaac: the world (physics, images, poses) from Isaac Sim; the MuJoCo sim keeps the config and the layouts
+        sim = IsaacSim(a.isaac, mj) if a.isaac else mj
+        cam = sim.camera_model("front") if a.isaac else FrontCamera(mj)
         if a.front_pitch_err:  # calibration error: the model looks further down than the rendered camera
             t = math.radians(-a.front_pitch_err)
             rx = np.array([[1, 0, 0], [0, math.cos(t), -math.sin(t)], [0, math.sin(t), math.cos(t)]])
             cam.r_bc = cam.r_bc @ rx
-        sim._arena_fps = footprints(sim)
-        sim._arena_heights = _heights(sim)
-        pair = pairing(sim.cfg)
+        sim._arena_fps = mj._arena_fps = footprints(mj)
+        sim._arena_heights = mj._arena_heights = _heights(mj)
+        pair = pairing(mj.cfg)
         a.room = a.room if a.room is not None else pair["search_room"]
         try:
+            if a.demo:
+                for ep in range(a.episodes):
+                    layout = sample_arena_layout(mj, rng, paired=True)
+                    run_demo(sim, cam, owl, layout, a, pair, ep, results)
+                a.targets = [f"demo_{oid}" for oid in a.targets]  # the summary per task of the demo
+                for r in results:
+                    r["target"] = f"demo_{r['target']}"
+                write_results(a, results)
+                a.targets = []
             for oid in a.targets:
                 for ep in range(a.episodes):
-                    layout = sample_arena_layout(sim, rng, paired=True)
+                    layout = sample_arena_layout(mj, rng, paired=True)
                     if layout is None:
                         logging.warning("%s %02d: no layout found", oid, ep)
                         continue
@@ -731,9 +1041,74 @@ def main() -> None:
                         r["time_s"],
                         r["wall_s"],
                     )
+                    if a.pick_place:
+                        pp = r["pick_place"] or {}
+                        logging.info(
+                            "%-22s %02d: PICK-PLACE %s %s (grab %s, stage 5 %s, place %s)",
+                            oid,
+                            ep,
+                            "OK " if pp.get("success") else "FAIL",
+                            pp.get("reason", "nav_failed"),
+                            (pp.get("grab") or {}).get("grab_ok"),
+                            (pp.get("stage5") or {}).get("final"),
+                            (pp.get("place") or {}).get("why"),
+                        )
         except KeyboardInterrupt:
             logging.info("stopped; %d episodes finished", len(results))
     print(json.dumps(write_results(a, results)[0], indent=1))
+
+
+def run_demo(sim, cam, owl, layout: dict, a, pair: dict, ep: int, results: list[dict]) -> None:
+    """--demo: one layout, the targets one after the other without a reset (navigate, grab, back to the container,
+    place; then on to the next). One overview video per task, joined into demo<ep>.mp4."""
+    videos = []
+    for k, oid in enumerate(a.targets):
+        video = a.video_dir / f"demo{ep:02d}_{k}_{oid}.mp4" if a.video_dir else None
+        faulthandler.dump_traceback_later(a.watchdog_s, exit=True)
+        r = run_pipeline(
+            sim, cam, owl, layout, oid, pair["partner"][oid], a, video, seed=a.seed * 1000 + ep, reset=k == 0
+        )
+        faulthandler.cancel_dump_traceback_later()
+        r.update(episode=ep, demo_step=k)
+        results.append(r)
+        write_results(a, results)
+        pp = r["pick_place"] or {}
+        logging.info(
+            "DEMO %02d step %d %-22s nav %s | %s %s (grabbed %s)",
+            ep,
+            k,
+            oid,
+            "OK " if r["success"] else "FAIL",
+            "OK " if pp.get("success") else "FAIL",
+            pp.get("reason", "nav_failed"),
+            r["judged_object"],
+        )
+        if video is not None:
+            videos.append(video.with_name(video.stem + "_overview.mp4"))
+    videos = [v for v in videos if v.exists()]
+    if videos:  # one demo video: the tasks' overview videos one after the other
+        out = a.video_dir / f"demo{ep:02d}.mp4"
+        writer = None
+        for v in videos:
+            cap = cv2.VideoCapture(str(v))
+            while True:
+                ok, f = cap.read()
+                if not ok:
+                    break
+                if writer is None:
+                    writer = cv2.VideoWriter(
+                        str(out),
+                        cv2.VideoWriter_fourcc(*"mp4v"),
+                        cap.get(cv2.CAP_PROP_FPS),
+                        (f.shape[1], f.shape[0]),
+                    )
+                writer.write(f)
+            cap.release()
+        if writer is not None:
+            writer.release()
+        steps = [r for r in results if r["episode"] == ep and "demo_step" in r]
+        ok = all((r["pick_place"] or {}).get("success") for r in steps) and len(steps) == len(a.targets)
+        logging.info("DEMO %02d: %s, video %s", ep, "ALL TASKS OK" if ok else "NOT ALL OK", out)
 
 
 def write_results(a, results: list[dict]) -> tuple[dict, dict]:
@@ -753,6 +1128,21 @@ def write_results(a, results: list[dict]) -> tuple[dict, dict]:
                 "median_time_s": float(np.median([r["time_s"] for r in rs])),
                 "reasons": reasons,
             }
+            if a.pick_place:  # the whole task: navigation, grab, back to the container, place
+                pps = [r.get("pick_place") or {} for r in rs]
+                pr: dict[str, int] = {}
+                for r, pp in zip(rs, pps, strict=True):
+                    k = pp.get("reason") or f"nav:{r['reason']}"
+                    pr[k] = pr.get(k, 0) + 1
+                summary[oid]["pick_place"] = {
+                    "success": f"{sum(bool(pp.get('success')) for pp in pps)}/{len(rs)}",
+                    "grab_ok": sum(bool((pp.get("grab") or {}).get("grab_ok")) for pp in pps),
+                    "stage5_in_region": sum(bool((pp.get("stage5") or {}).get("in_region")) for pp in pps),
+                    "placed_inside": sum(  # the object in the container at the end, whatever else the judge says
+                        bool(((pp.get("place") or {}).get("detail") or {}).get("inside")) for pp in pps
+                    ),
+                    "reasons": pr,
+                }
     keys = (
         "seed",
         "odo_error",
@@ -764,7 +1154,16 @@ def write_results(a, results: list[dict]) -> tuple[dict, dict]:
         "obj_threshold",
         "prompt_threshold",
     )
-    keys += ("front_pitch_err", "wrist_fovy_model", "look_pose", "look_joint_err")
+    keys += (
+        "front_pitch_err",
+        "wrist_fovy_model",
+        "look_pose",
+        "look_joint_err",
+        "pick_place",
+        "vla",
+        "vla_base",
+        "vla_stages",
+    )
     head = {k: getattr(a, k) for k in keys}
     if a.output:
         a.output.parent.mkdir(parents=True, exist_ok=True)

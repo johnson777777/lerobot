@@ -272,7 +272,7 @@ def floor_contact(
 
 def floor_points_cam(cam, u: np.ndarray, v: np.ndarray, height: float = 0.0) -> np.ndarray:
     """(N,) pixels -> (M, 2) base-frame (right, forward) on the plane `height` m above the floor (pinhole `cam`)."""
-    d = np.stack([(u - cam.w / 2) / cam.f, -(v - cam.h / 2) / cam.f, -np.ones_like(u, float)], 1) @ cam.r_bc.T
+    d = np.stack([(u - cam.cx) / cam.f, -(v - cam.cy) / cam.f, -np.ones_like(u, float)], 1) @ cam.r_bc.T
     d = d[d[:, 2] < -1e-6]
     s = (cam.t_bc[2] - (height - cam.root_z)) / -d[:, 2]
     return (cam.t_bc + s[:, None] * d)[:, :2]
@@ -295,14 +295,15 @@ class WristCamera(FrontCamera):
         self.r_bc = rb.T @ d.cam_xmat[cid].reshape(3, 3)
         self.t_bc = rb.T @ (d.cam_xpos[cid] - pb)
         self.root_z = float(pb[2])
+        self.cx, self.cy = self.w / 2, self.h / 2
 
 
 def rotate_camera(cam, k: int):
     """The pinhole model of np.rot90(image, k) (k quarter turns counter-clockwise) of the image of `cam`."""
     c = copy.copy(cam)
     m = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-    for _ in range(k % 4):
-        c.r_bc, c.w, c.h = c.r_bc @ m, c.h, c.w
+    for _ in range(k % 4):  # pixel (u, v) -> (v, w - u)
+        c.r_bc, c.cx, c.cy, c.w, c.h = c.r_bc @ m, c.cy, c.w - c.cx, c.h, c.w
     return c
 
 

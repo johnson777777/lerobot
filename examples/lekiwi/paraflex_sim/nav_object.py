@@ -95,8 +95,8 @@ def outline_inside(cam: FrontCamera, sim: ParaFlexLeKiwiSim, oid: str) -> float:
     p = np.concatenate([c[i] + np.linspace(0, 1, 20)[:, None] * (c[j] - c[i]) for i, j in edges])
     pc = (p - cam.t_bc) @ cam.r_bc
     front = pc[:, 2] < -1e-3
-    u = cam.w / 2 + cam.f * pc[:, 0] / np.where(front, -pc[:, 2], 1)
-    v = cam.h / 2 - cam.f * pc[:, 1] / np.where(front, -pc[:, 2], 1)
+    u = cam.cx + cam.f * pc[:, 0] / np.where(front, -pc[:, 2], 1)
+    v = cam.cy - cam.f * pc[:, 1] / np.where(front, -pc[:, 2], 1)
     return float((front & (u >= 0) & (u <= cam.w) & (v >= 0) & (v <= cam.h)).mean())
 
 
@@ -160,7 +160,7 @@ def wall_lines(
 
 def floor_points(cam: FrontCamera, u: np.ndarray, v: np.ndarray, height: float = 0.0) -> np.ndarray:
     """Vectorised FrontCamera.floor_point: (N,) pixels -> (M, 2) base-frame (right, forward) on the plane `height`."""
-    d = np.stack([(u - cam.w / 2) / cam.f, -(v - cam.h / 2) / cam.f, -np.ones_like(u, float)], 1) @ cam.r_bc.T
+    d = np.stack([(u - cam.cx) / cam.f, -(v - cam.cy) / cam.f, -np.ones_like(u, float)], 1) @ cam.r_bc.T
     d = d[d[:, 2] < -1e-6]
     s = (cam.t_bc[2] - (height - cam.root_z)) / -d[:, 2]
     return (cam.t_bc + s[:, None] * d)[:, :2]

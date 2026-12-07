@@ -135,19 +135,20 @@ class FrontCamera:
         )  # camera axes in the base frame (MuJoCo camera: x right, y up, looks along -z)
         self.t_bc = m.cam_pos[cid].copy()
         self.root_z = float(m.body("base").pos[2])  # base frame origin height above the floor
+        self.cx, self.cy = self.w / 2, self.h / 2  # principal point (px); MuJoCo cameras are centred
 
     def project(self, pts_base: np.ndarray, scale: float = 1.0) -> np.ndarray | None:
         """(N, 3) base-frame points -> (N, 2) pixels (u right, v down); None if any point is behind the camera."""
         pc = (pts_base - self.t_bc) @ self.r_bc
         if np.any(pc[:, 2] > -1e-3):
             return None
-        u = self.w / 2 + self.f * pc[:, 0] / -pc[:, 2]
-        v = self.h / 2 - self.f * pc[:, 1] / -pc[:, 2]
+        u = self.cx + self.f * pc[:, 0] / -pc[:, 2]
+        v = self.cy - self.f * pc[:, 1] / -pc[:, 2]
         return np.stack([u, v], 1) * scale
 
     def floor_point(self, u: float, v: float, height: float = 0.0) -> np.ndarray | None:
         """Base-frame (right, forward) where the ray of pixel (u, v) meets the plane `height` m above the floor."""
-        d = self.r_bc @ np.array([(u - self.w / 2) / self.f, -(v - self.h / 2) / self.f, -1.0])
+        d = self.r_bc @ np.array([(u - self.cx) / self.f, -(v - self.cy) / self.f, -1.0])
         z0 = self.t_bc[2] - (height - self.root_z)
         if d[2] >= -1e-6:
             return None
@@ -187,8 +188,8 @@ def outline_inside_fraction(cam: FrontCamera, fwd: float, right: float, yaw_deg:
     pts = np.concatenate([c[i] + np.linspace(0, 1, 20)[:, None] * (c[j] - c[i]) for i, j in edges])
     pc = (pts - cam.t_bc) @ cam.r_bc
     front = pc[:, 2] < -1e-3
-    u = cam.w / 2 + cam.f * pc[:, 0] / np.where(front, -pc[:, 2], 1)
-    v = cam.h / 2 - cam.f * pc[:, 1] / np.where(front, -pc[:, 2], 1)
+    u = cam.cx + cam.f * pc[:, 0] / np.where(front, -pc[:, 2], 1)
+    v = cam.cy - cam.f * pc[:, 1] / np.where(front, -pc[:, 2], 1)
     inside = front & (u >= 0) & (u <= cam.w) & (v >= 0) & (v <= cam.h)
     return float(inside.mean())
 
@@ -224,6 +225,8 @@ def goal_status(sim: ParaFlexLeKiwiSim, cam: FrontCamera, box: str) -> dict:
 
 def robot_contacts(sim: ParaFlexLeKiwiSim) -> set[str]:
     """Names of the bodies (or world geoms) that the robot touches now."""
+    if hasattr(sim, "robot_contacts"):  # isaac_client.IsaacSim
+        return sim.robot_contacts()
     m, d = sim.model, sim.data
     if not hasattr(sim, "_robot_bodies"):
         rb = set()
