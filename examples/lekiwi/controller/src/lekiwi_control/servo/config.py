@@ -34,6 +34,19 @@ class YoloConfig(BaseModel):
     frames_bgr: bool = False
 
 
+class OwlConfig(BaseModel):
+    model: str = "google/owlv2-base-patch16-ensemble"
+    device: str = "cuda"
+    # prompt -> (servo class name, minimum score). Scores on the real runs 2026-12-09: red marker 0.66-0.69, blue
+    # marker 0.50, screwdriver 0.34-0.54, blue box 0.38-0.72, green box 0.66-0.69, white bin 0.47-0.62; the gripper
+    # reads as "white mesh trash bin" up to 0.34 (hence 0.4). Screws score low on OWLv2 (navigation/align: 0.03).
+    prompts: dict[str, tuple[str, float]] = Field(default_factory=lambda: {
+        "red marker": ("red_marker", 0.3), "blue marker": ("blue_marker", 0.3), "screw": ("screw", 0.15),
+        "screwdriver": ("big_screwdriver", 0.3), "box cutter": ("tool_cutter", 0.25),
+        "white mesh trash bin": ("white_bin", 0.4), "green plastic box": ("green_box", 0.3),
+        "blue plastic box": ("blue_box", 0.3)})
+
+
 class PixelGoal(BaseModel):
     camera: Literal["front", "wrist"]
     point: Literal["centre", "top", "bottom"] = "centre"  # which point of the box is compared
@@ -77,10 +90,15 @@ class ApproachConfig(BaseModel):
     max_step_m: float = Field(0.25, gt=0)        # drive at most this far between looks
     creep_m: float = Field(0.04, gt=0)           # item lost below the front image: creep forward to find it
     creep_steps: int = Field(4, ge=0)
+    creep_min_m: float = Field(0.15, ge=0)       # no creeping once the map puts the item closer (wrist's near edge)
     gate_m: float = Field(0.25, gt=0)            # a sighting this close to the tracked position is the same item
     box_far_v: float = Field(0.95, gt=0, le=1)   # box bottom edge above this row: still far (front estimate)
     max_steps: int = Field(12, ge=1)
     turn_tol_deg: float = Field(1.0, gt=0)
+    # tracking on the move (servo.track_drive): detect on every new frame pair while driving
+    lost_s: float = Field(2.0, gt=0)             # no sighting for this long: lost
+    drive_turn_deg: float = Field(25.0, gt=0)    # aim further off than this: turn in place first
+    track_timeout_s: float = Field(30.0, gt=0)
 
 
 class PixelServoConfig(BaseModel):
@@ -96,6 +114,8 @@ class PixelServoConfig(BaseModel):
 
 
 class ServoConfig(BaseModel):
+    detector: str = Field("owl", pattern="^(owl|yolo)$")
+    owl: OwlConfig = Field(default_factory=OwlConfig)
     yolo: YoloConfig = Field(default_factory=YoloConfig)
     # YOLO class -> item category (configs/categories.yaml names) ...
     items: dict[str, str] = Field(default_factory=lambda: {
@@ -125,6 +145,11 @@ class ServoConfig(BaseModel):
         "blue_box": ColourBox(lo=(95, 140, 90), hi=(107, 255, 240))})
     colour_min_area: float = Field(0.015, gt=0)
     merge_radius_m: float = Field(0.10, gt=0)            # map: sightings this close are one object
+    box_keepout_m: float = Field(0.25, ge=0)             # map: items this close to a known box are in it: never grabbed
+    push_m: float = Field(0.12, gt=0)                    # VLA grab: target this far past the grab point = pushed away
+    push_watch_s: float = Field(0.05, ge=0)              # VLA grab: pause between front glances; 0 = no push watch
+    judge_timeout_s: float = Field(15.0, gt=0)           # Claude judge (--judge): no answer by then = local check
+    regrab_max: int = Field(2, ge=0)                     # pushed away: reposition the base and grab again this often
     max_failures: int = Field(2, ge=1)                   # grab attempts per item before it is skipped
     backoff_m: float = Field(0.15, ge=0)                 # after a grab / place: back straight this far first
     keep_in_radius_m: float = Field(1.0, gt=0)           # odometry fence around the start spot (arena centre)

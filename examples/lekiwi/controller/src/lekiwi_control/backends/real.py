@@ -60,7 +60,11 @@ ARM_KEYS = ("arm_shoulder_pan.pos", "arm_shoulder_lift.pos", "arm_elbow_flex.pos
             "arm_wrist_flex.pos", "arm_wrist_roll.pos", "arm_gripper.pos")  # LeRobot 0.7 LeKiwi (verified keys)
 FPS_WINDOW_S = 2.0
 HOST_WATCHDOG_S = 0.5  # lekiwi_host keeps executing the last base command this long
-MOVING_EPS = 1e-3      # |velocity| below this counts as standing still
+# Reported base velocity below these counts as standing still. Was 1e-3 for all three: a VLA grab with the base
+# commanded to zero for 13 s still tripped the gap guard (real run 2026-12-09), wheel readings jitter while the arm
+# moves. Floors sit well under the slowest real motion (drive 0.01 m/s, turn min_wz 4 deg/s).
+MOVING_EPS_M_S = 0.005
+MOVING_EPS_DEG_S = 1.0
 
 ClientFactory = Callable[[RealConfig], Any]
 
@@ -247,7 +251,7 @@ class RealLeKiwiBackend:
             elif dt > self.cfg.odom_max_gap_s and self.armed and self._maybe_moving(now - dt, vel):
                 self._odom_gap = dt
                 log.warning("real backend: %.2f s observation gap while the base may be moving: "
-                            "odometry lost motion", dt)
+                            "odometry lost motion (velocity before %s, after %s)", dt, self._odom_vel, vel)
             self._odom_t, self._odom_vel = now, vel
             obs["base_odom"] = {"x_m": self._odom.x, "y_m": self._odom.y, "yaw_rad": self._odom.yaw}
         with self._mu:
@@ -263,8 +267,9 @@ class RealLeKiwiBackend:
         """Could the base have moved during a gap that started at `gap_start`? Yes if it reported motion
         just before or after the gap, or a non-zero command was sent recently enough for the host to
         still be executing it when the gap started."""
-        if any(abs(v) > MOVING_EPS for v in (*self._odom_vel, *vel)):
-            return True
+        for vx, vy, wz in (self._odom_vel, vel):
+            if abs(vx) > MOVING_EPS_M_S or abs(vy) > MOVING_EPS_M_S or abs(wz) > MOVING_EPS_DEG_S:
+                return True
         t = self._move_cmd_t
         return t is not None and t >= gap_start - HOST_WATCHDOG_S - 0.1
 
@@ -363,13 +368,13 @@ class RealLeKiwiBackend:
         if not self._open:
             return "not connected"
         age = self.age_s
-        if age is None or age > self.cfg.motion.max_obs_age_s:
+        if self.cfg.safety and (age is None or age > self.cfg.motion.max_obs_age_s):
             return f"observations stale ({age if age is None else round(age, 3)} s)"
         missing = [k for k in ARM_KEYS if k not in self._obs]
         if missing:
             return f"arm positions missing from the observation: {missing}"
         rate_min = self.cfg.min_obs_rate_hz
-        if rate_min > 0 and self._open_t is not None and self._clock() - self._open_t >= FPS_WINDOW_S:
+        if self.cfg.safety and rate_min > 0 and self._open_t is not None and self._clock() - self._open_t >= FPS_WINDOW_S:
             fps = self.fps()
             if fps is None or fps < rate_min:
                 return (f"observation rate {fps} Hz < real.min_obs_rate_hz {rate_min}: another client on "
@@ -443,14 +448,17 @@ class RealLeKiwiBackend:
         if extra:
             raise InvalidInput(f"armed real backend refuses {extra}: gripper needs real.motion.gripper_enabled "
                                "(+ gripper_range), other arm joints real.motion.arm_enabled")
+        safe = self.cfg.safety
         joints = {k: float(action[k]) for k in ARM_KEYS if k != GRIPPER_KEY and k in action}
-        if any(not math.isfinite(v) for v in joints.values()):
+        if safe and any(not math.isfinite(v) for v in joints.values()):
             raise InvalidInput("non-finite arm command")
         if grip is not None:
             g = float(grip)
-            if not math.isfinite(g):
+            if safe and not math.isfinite(g):
                 raise InvalidInput("non-finite gripper command")
-            if m.gripper_range is not None:
+            if not safe:
+                lo, hi = -math.inf, math.inf
+            elif m.gripper_range is not None:
                 lo, hi = sorted(m.gripper_range)
             elif m.arm_enabled:
                 lo, hi = 0.0, 100.0
@@ -458,17 +466,19 @@ class RealLeKiwiBackend:
                 raise InvalidInput("gripper command refused: set real.motion.gripper_range in configs/local.yaml")
             new_goal = max(lo, min(hi, g))
         vals = [float(action.get(k, 0.0)) for k in BASE_VEL_KEYS]
-        if any(not math.isfinite(v) for v in vals):
+        if safe and any(not math.isfinite(v) for v in vals):
             raise InvalidInput("non-finite base command")
-        vx = max(-m.max_vx_m_s, min(m.max_vx_m_s, vals[0]))
-        vy = max(-m.max_vy_m_s, min(m.max_vy_m_s, vals[1]))
-        wz = max(-m.max_wz_deg_s, min(m.max_wz_deg_s, vals[2]))
+        vx, vy, wz = vals
+        if safe:
+            vx = max(-m.max_vx_m_s, min(m.max_vx_m_s, vx))
+            vy = max(-m.max_vy_m_s, min(m.max_vy_m_s, vy))
+            wz = max(-m.max_wz_deg_s, min(m.max_wz_deg_s, wz))
         age = self.age_s
-        if age is None or age > m.max_obs_age_s:
+        if safe and (age is None or age > m.max_obs_age_s):
             await self.disarm("stale observations")
             raise Conflict(f"observations stale ({age} s): disarmed")
         gap = self._odom_gap
-        if gap is not None:
+        if safe and gap is not None:
             await self.disarm("odometry gap")
             raise Conflict(f"{gap:.2f} s observation gap while moving: odometry lost motion; disarmed")
         if new_goal is not None:
@@ -476,12 +486,13 @@ class RealLeKiwiBackend:
         if joints:
             with self._mu:
                 obs = dict(self._obs)
-            step = m.arm_max_step_deg
-            self._arm_goal = {**self._arm_goal, **{k: max(float(obs[k]) - step, min(float(obs[k]) + step, v))
+            step = m.arm_max_step_deg if safe else None
+            self._arm_goal = {**self._arm_goal, **{k: v if step is None else max(float(obs[k]) - step,
+                                                                                 min(float(obs[k]) + step, v))
                                                    for k, v in joints.items() if k in obs}}
         await asyncio.to_thread(self._send_blocking, self._hold_action(vx, vy, wz))
         # the host executes the newest command: a zero command ends "possibly moving" from our side
-        self._move_cmd_t = self._clock() if max(abs(vx), abs(vy), abs(wz)) > MOVING_EPS else None
+        self._move_cmd_t = self._clock() if max(abs(vx), abs(vy), abs(wz)) > 1e-3 else None  # any real command
 
     async def stop(self) -> None:
         """Read-only (never sent anything): no-op, the host watchdog keeps the base stopped.

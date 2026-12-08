@@ -12,6 +12,8 @@
 # meet (the camera is 0.07 m up and looks 10 deg up): the config refuses goals without a usable Jacobian.
 # measured: false would make the run refuse to arm (placeholder).
 
+detector: owl              # owl (OWLv2, prompts and per-prompt scores: servo/config.py OwlConfig) | yolo
+
 yolo:
   repo: SHINE676767/lekiwi-yolo
   file: best.pt

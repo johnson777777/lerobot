@@ -48,6 +48,24 @@ async def test_drive_straight_ignores_age_of_latest_perception() -> None:
 
 
 @pytest.mark.anyio
+async def test_drive_straight_ramps_up_and_brakes_smoothly() -> None:
+    port = FakePort(stale_s=0.0)
+    cmds = []
+    act = port.act
+
+    async def record(vx: float, vy: float, wz: float, arm=None) -> Perception:
+        cmds.append(vx)
+        return await act(vx, vy, wz, arm)
+
+    port.act = record
+    p = await drive_straight(port, 0.3, 0.08)
+    assert p.odom.x == pytest.approx(0.5, abs=0.006)
+    assert cmds[0] <= 0.02 and max(cmds) <= 0.08                  # no jump to full speed
+    assert all(b - a <= 0.0151 for a, b in zip(cmds, cmds[1:], strict=False))   # 0.15 m/s^2 at 10 Hz
+    assert cmds[-3] > cmds[-2] > cmds[-1] and cmds[-1] < 0.05     # braked, not cut from full speed
+
+
+@pytest.mark.anyio
 async def test_drive_straight_still_times_out_when_not_moving() -> None:
     port = FakePort(stale_s=0.0, moves=False)
     with pytest.raises(NavError, match="timed out"):

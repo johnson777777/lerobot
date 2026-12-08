@@ -41,3 +41,13 @@ lerobot-rollout --strategy.type=base --policy.path=jjjff/pi05_paraflex --inferen
 To use it:
 ~/lerobot-viz-local/start.sh
 Then open http://localhost:3000/<org>/<dataset>/episode_0, for example http://localhost:3000/jjjff/paraflex-seperate/episode_0. Press Ctrl+C to stop it.
+# Visual-servo demo (OWL + pi0.5, PC; start the RPi host first; put the LeKiwi at the arena centre: that spot is the odometry origin it returns to)
+# needs examples/lekiwi/controller/configs/local.yaml (gitignored):
+#   real: {remote_ip: 192.168.50.96, safety: false, motion: {enabled: true, gripper_enabled: true, gripper_range: [0, 100], arm_enabled: true, arm_max_step_deg: null}}
+# safety: false = no runtime checks at all (no clamps, no stale-link disarm): keep a hand at the power switch
+cd examples/lekiwi/controller
+# full mission: --video saves mp4s to logs/servo/<time>/, --gui = native RTC knobs, --display_data true = Rerun with the OWL boxes; add --step to wait for Enter before every phase, --judge haiku to let Claude check each grab (needs ANTHROPIC_API_KEY)
+python scripts/run_servo.py --arm --policy /home/maxwell/fast/lerobot/outputs/train/pi05_comp382_total/checkpoints/007000/pretrained_model --video --gui --display_data true
+# VLA only, base still (tune the RTC knobs; logs in logs/tune_vla/)
+python scripts/tune_vla.py --policy /home/maxwell/fast/lerobot/outputs/train/pi05_comp382_total/checkpoints/007000/pretrained_model --task markers
+# --policy must be an absolute path (or a Hub id): a relative path that does not exist is sent to the Hub

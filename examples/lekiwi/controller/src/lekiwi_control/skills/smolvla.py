@@ -6,17 +6,14 @@ preprocessor already renames front / wrist to camera1 / camera2, the map the mod
 with), `prepare_observation_for_inference(obs, device, task, "lekiwi_client")`,
 `predict_action_chunk`, postprocessor -> (chunk, 9) actions in dataset units.
 
-Chunks are played back by elapsed time at `fps` (the control loop may tick slower than 30 Hz);
-a new chunk is inferred when `n_action_steps` actions have been used. Only the arm keys are
-returned: the VLA skill forces the base to zero. Whether a run is over is decided by the skill's
-stop rule, not here. The state is always the 9 dataset values (6 arm joints + 3 base velocities), as
-lerobot-rollout sends them: the Maxwell-HSU lekiwi-final-smolvla-* config.json declares
-observation.state [6], but the saved normalizer stats are 9-dim and the normalizer does not slice,
-so 6 values would fail (scripts/check_vla_checkpoint.py reports both). No RTC here (lerobot-rollout
-uses --inference.type=rtc): expect a short pause and less smooth motion at every new chunk.
+Actions come from lerobot's own RTC engine (`lerobot.inference`, what `lerobot-rollout --inference.type=rtc`
+runs): chunks computed in a background thread, guided RTC, one queued action per control tick, sent as they are
+(NativeRtcRun). Only its native settings are tunable: rtc execution_horizon / max_guidance_weight, queue_threshold,
+fps (one action per tick: the control loop runs at fps) and the policy's denoising steps. Only the arm keys are
+returned: the VLA skill forces the base to zero. Whether a run is over is decided by the skill's stop rule. The
+state is always the 9 dataset values (6 arm joints + 3 base velocities), as lerobot-rollout sends them.
 
-UNTESTED on hardware and not run in automated tests (needs lerobot, torch and a GPU). On the real
-robot it needs `real.motion.arm_enabled` (each joint target step-limited by the backend).
+Not run in automated tests (needs lerobot, torch and a GPU). On the real robot it needs `real.motion.arm_enabled`.
 """
 
 from __future__ import annotations
@@ -49,8 +46,8 @@ def resolve_checkpoint(cfg: Any) -> str:
 
 
 class SmolVlaProvider:
-    """`SkillSettings.vla` for policy smolvla. `observe()` returns the newest backend observation
-    (state keys + `front` / `wrist` RGB frames)."""
+    """`SkillSettings.vla` for policy smolvla (any lerobot chunk policy: SmolVLA, pi0.5, ...). `observe()`
+    returns the newest backend observation (state keys + `front` / `wrist` RGB frames)."""
 
     mock = False
 
@@ -59,6 +56,7 @@ class SmolVlaProvider:
         self.observe = observe
         self._loaded: tuple[Any, Any, Any] | None = None
         self._lock = threading.Lock()
+        self.current: NativeRtcRun | None = None
 
     def ensure_loaded(self) -> None:
         """Blocking (seconds to minutes): call from a worker thread."""
@@ -75,51 +73,89 @@ class SmolVlaProvider:
             policy.eval()
             pre, post = make_pre_post_processors(policy_cfg=config, pretrained_path=str(path))
             self._loaded = (policy, pre, post)
-            log.info("SmolVLA loaded from %s in %.1f s", path, time.monotonic() - t0)
+            log.info("VLA %s loaded from %s in %.1f s", config.type, path, time.monotonic() - t0)
 
-    def make(self, kind: str, instruction: str, params: dict[str, Any]) -> SmolVlaRun:
+    def make(self, kind: str, instruction: str, params: dict[str, Any]) -> NativeRtcRun:
         self.ensure_loaded()
         assert self._loaded is not None
+        if self.current is not None:
+            self.current.close()  # one engine at a time
         policy, pre, post = self._loaded
-        policy.reset()
-        return SmolVlaRun(policy, pre, post, instruction, self.observe, self.cfg)
+        self.current = NativeRtcRun(policy, pre, post, instruction, self.observe, self.cfg)
+        return self.current  # the tuning panel reads its latency / starvation
 
     def release(self, station: str) -> dict[str, Any]:
         return {}  # real robot / no ground truth: the skill only opens the gripper
 
 
-class SmolVlaRun:
+class _EngineRobot:
+    """What the RTC engine needs to know about the robot (lerobot.inference.base.InferenceRobot). It never sends:
+    VlaSkill does. No hold support, as LeKiwiClient under lerobot-rollout."""
+
+    action_features = dict.fromkeys(STATE_NAMES, float)
+    robot_type = "lekiwi_client"
+    observation_time = None  # the engine takes the time of notify_observation
+    supports_hold = supports_command_hold = supports_position_hold = False
+
+    def configure_hold(self) -> None:
+        return None
+
+
+class NativeRtcRun:
+    """One VLA run on lerobot's RTC engine, as lerobot-rollout --inference.type=rtc: every step() publishes the
+    newest observation and dispatches the next queued action unchanged (none while the queue is empty)."""
+
     mock = False
-    name = "smolvla"
+    name = "lerobot-rtc"
 
     def __init__(self, policy: Any, pre: Any, post: Any, task: str, observe: Callable[[], dict[str, Any]],
                  cfg: Any) -> None:
-        self.policy, self.pre, self.post, self.task, self.observe, self.cfg = policy, pre, post, task, observe, cfg
-        self.n_steps = int(cfg.n_action_steps or getattr(policy.config, "n_action_steps", 50))
-        self.chunk: Any = None
-        self.chunk_t = 0.0
-
-    def _infer(self) -> Any:
         import numpy as np  # noqa: PLC0415
-        import torch  # noqa: PLC0415
 
-        from lerobot.policies.utils import prepare_observation_for_inference  # noqa: PLC0415
+        from lerobot.inference import RTCInferenceConfig, create_inference_engine  # noqa: PLC0415
+        from lerobot.policies import RTCConfig  # noqa: PLC0415
+        from lerobot.utils.action_interpolator import ActionInterpolator  # noqa: PLC0415
+        from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features  # noqa: PLC0415
 
-        obs = self.observe()
-        missing = [k for k in (*STATE_NAMES, "front", "wrist") if k not in obs]
-        if missing:
-            raise RuntimeError(f"observation lacks {missing} (cameras front + wrist and the 9 state keys)")
-        x = {"observation.state": np.asarray([float(obs[k]) for k in STATE_NAMES], dtype=np.float32),
-             "observation.images.front": obs["front"], "observation.images.wrist": obs["wrist"]}
-        with torch.inference_mode():
-            device = torch.device(self.policy.config.device)
-            batch = self.pre(prepare_observation_for_inference(x, device, self.task, "lekiwi_client"))
-            chunk = self.policy.predict_action_chunk(batch)
-            return self.post(chunk).squeeze(0).float().cpu().numpy()
+        self.observe = observe
+        obs = observe()
+        cams = {c: tuple(np.asarray(obs[c]).shape) for c in ("front", "wrist") if c in obs}
+        features = combine_feature_dicts(
+            hw_to_dataset_features(dict.fromkeys(STATE_NAMES, float), "action"),
+            hw_to_dataset_features({**dict.fromkeys(STATE_NAMES, float), **cams}, "observation"))
+        rtc = RTCConfig(execution_horizon=cfg.rtc_horizon, max_guidance_weight=cfg.max_guidance_weight)
+        policy.config.rtc_config = rtc  # as rollout/context.py does for --inference.type=rtc
+        policy.init_rtc_processor()
+        self.engine = create_inference_engine(
+            RTCInferenceConfig(rtc=rtc, queue_threshold=cfg.queue_threshold), policy=policy, preprocessor=pre,
+            postprocessor=post, robot_wrapper=_EngineRobot(), dataset_features=features,
+            ordered_action_keys=list(STATE_NAMES), task=task, fps=cfg.fps, device=policy.config.device)
+        self.engine.latency.configure(3600.0)
+        self.interp = ActionInterpolator(multiplier=1)
+        self.engine.reset()
+        self.engine.start()
+        self.engine.resume()
+        self.starved = 0  # ticks with no action to send (the queue ran empty; also while the first chunk computes)
+
+    @property
+    def latencies(self) -> list[float]:
+        return self.engine.latency.recent(time.monotonic())
 
     def step(self, t: float, arm: dict[str, float]) -> dict[str, float]:
-        i = int((t - self.chunk_t) * self.cfg.fps)
-        if self.chunk is None or i >= min(self.n_steps, len(self.chunk)):
-            self.chunk, self.chunk_t, i = self._infer(), t, 0
-        a = self.chunk[i]
-        return {k: float(a[j]) for j, k in enumerate(STATE_NAMES) if k in ARM_KEYS}
+        from lerobot.inference import dispatch_tick  # noqa: PLC0415
+
+        from .base import SkillError  # noqa: PLC0415
+
+        if self.engine.failed:
+            raise SkillError(f"RTC engine failed: {self.engine.failure_traceback}")
+        self.engine.notify_observation(dict(self.observe()))
+        sent: list[Any] = []
+        dispatch_tick(self.engine, self.interp, None, send=sent.append)
+        if not sent:
+            self.starved += 1
+            return {}  # nothing queued: the backend keeps the last commanded joints
+        a = sent[0]
+        return {k: float(a[i]) for i, k in enumerate(STATE_NAMES) if k in ARM_KEYS}
+
+    def close(self) -> None:
+        self.engine.stop()

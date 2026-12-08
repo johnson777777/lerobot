@@ -124,6 +124,20 @@ async def test_gap_while_standing_still_is_harmless(rig) -> None:
 
 
 @pytest.mark.anyio
+async def test_gap_with_wheel_jitter_while_commanded_still_is_harmless(rig) -> None:
+    """Real run 2026-12-09: VLA grab, base at zero for 13 s, a 0.21 s gap disarmed on wheel-reading jitter."""
+    b, _, clock = rig
+    b.arm()
+    await b.send_action({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, "ex")
+    step(b, clock, 1.0)                                   # the host has long stopped the base
+    step(b, clock, 0.05, vx=0.002, wz=0.5)                # jitter while the arm moves
+    step(b, clock, 0.21, vx=-0.003, wz=-0.4)              # observation gap
+    assert b.robot_state()["odom_gap_s"] is None
+    await b.send_action({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, "ex")
+    assert b.armed
+
+
+@pytest.mark.anyio
 async def test_gap_right_after_a_move_command_counts_as_moving(rig) -> None:
     """The host keeps executing the last command for 0.5 s even if the reported velocity is still 0."""
     b, _, clock = rig

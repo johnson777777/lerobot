@@ -17,6 +17,7 @@ MAX_ERRORS_IN_ROW items in a row ended in a motion or arm error.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -28,7 +29,46 @@ from ..skills.arm import ArmPoseSkill
 from ..skills.base import SkillContext, SkillError
 from ..skills.vla import GRIPPER, VlaSkill
 from .config import ServoConfig
-from .servo import Eyes, ServoError, approach_box, approach_item, drive, pixel_servo, track, turn_by
+from .servo import Eyes, Look, ServoError, approach_box, approach_item, drive, pixel_servo, track, turn_by
+from .vision import floor_pos, to_world
+
+PUSH_FAR_M = 0.6  # farther than this from the grab point: another item, not the pushed target
+
+
+class PushWatch:
+    """During a VLA grab (base still): front-camera glances for the target knocked away from the grab point. Two
+    sightings in a row of a new floor item of its category push_m..PUSH_FAR_M from the grab point = pushed."""
+
+    def __init__(self, eyes: Eyes, target: Any, cat: str, grab_xy: tuple[float, float], grip_open: float) -> None:
+        self.eyes, self.cat, self.grab_xy, self.grip_open = eyes, cat, grab_xy, grip_open
+        self.others = [s.xy for s in eyes.map.items if s is not target and s.category == cat]
+        self.at: tuple[float, float] | None = None
+
+    def moved(self, look: Look) -> tuple[float, float] | None:
+        cfg = self.eyes.cfg
+        for d in look.items("front", cfg, self.cat):
+            p = floor_pos(d, self.eyes.cams)
+            if p is None:
+                continue
+            xy = to_world(look.pose, p)
+            if (cfg.push_m <= math.dist(xy, self.grab_xy) <= PUSH_FAR_M
+                    and all(math.dist(xy, o) > 1.5 * cfg.merge_radius_m for o in self.others)):
+                return xy
+        return None
+
+    async def run(self) -> None:
+        hits, opened = 0, False
+        while self.at is None and self.eyes.cfg.push_watch_s > 0:  # read live: the tuning panel may turn it off
+            grip = float(self.eyes.port.arm_state().get(GRIPPER, 0.0))
+            opened = opened or grip >= self.grip_open
+            if opened and grip < self.grip_open:
+                return  # closed after opening: an item in the hand can show on the front camera, stop watching
+            look = await self.eyes.glance(holding=True)
+            xy = self.moved(look)
+            hits = hits + 1 if xy else 0
+            if hits >= 2:
+                self.at = xy
+            await asyncio.sleep(self.eyes.cfg.push_watch_s)
 
 MAX_ERRORS_IN_ROW = 3
 
@@ -36,7 +76,8 @@ MAX_ERRORS_IN_ROW = 3
 class ServoMission:
     def __init__(self, port: Any, eyes: Eyes, settings: Any, cfg: ServoConfig,
                  confirm: Callable[[str], Awaitable[None]] | None = None, clock: Callable[[], float] = time.monotonic,
-                 time_limit_s: float | None = None) -> None:
+                 time_limit_s: float | None = None, judge: Any = None) -> None:
+        self.judge = judge  # servo/judge.py ClaudeJudge, or None: the local checks only
         self.port, self.eyes, self.settings, self.cfg = port, eyes, settings, cfg
         self.log = eyes.log
         self.confirm = confirm
@@ -173,6 +214,9 @@ class ServoMission:
         res = await approach_item(self.eyes, target, gbase)
         self.log.event("approach", **res)
         if res["status"] != "handoff":
+            # the wrist never saw it where the front put it: a false detection (real run 2026-12-09: tripod feet as
+            # red_marker); retrying only drives at it again, so skip it now
+            target.failures = self.cfg.max_failures - 1
             self._failed(target, "approach")
             return
         # which item the wrist sees: nearest to its own category's grab goal
@@ -209,33 +253,114 @@ class ServoMission:
                        skipped=target.done)
 
     async def grab(self, target: Any, cat: str) -> bool:
+        """VLA grab; if the item was pushed away (seen during the run or after a miss), reposition the base on it and
+        grab again, up to regrab_max times."""
+        for rnd in range(self.cfg.regrab_max + 1):
+            res = await self._grab_once(target, cat)
+            if res != "moved":
+                return res == "ok"
+            if rnd == self.cfg.regrab_max or not await self._reposition(target, cat):
+                break
+        self._failed(target, "pushed away")
+        return False
+
+    async def _grab_once(self, target: Any, cat: str) -> str:
+        """ok | missed (already counted as a failure) | moved (pushed off the grab point, still in view)."""
         cfg = self.cfg
         goal = cfg.goals[cat].grab
         self.stats["grab_attempts"] += 1
         await self._step(f"VLA grab {cat}")
+        gbase = self.eyes.cams["wrist"].ground(goal.u, goal.v, goal.z) or (0.25, 0.0)
+        assert self.settings.script is not None
+        watch = PushWatch(self.eyes, target, cat, to_world(self.port.latest().odom, gbase),
+                          self.settings.script.vla.gripper_open_min / 2)
+        task = asyncio.create_task(watch.run())
+        out: dict[str, Any] = {}
+        err = None
         try:
-            out = await VlaSkill("pick", self.settings).run(self._ctx("pick"), {"category": cat})
+            out = await VlaSkill("pick", self.settings).run(self._ctx("pick"),
+                                                            {"category": cat, "abort": lambda: watch.at is not None})
         except SkillError as e:
-            self.log.event("grab_vla_failed", error=str(e))
-            self._failed(target, "grab VLA")
-            return False
+            err = str(e)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if watch.at is not None:
+            self.log.event("grab_pushed", category=cat, at=[round(v, 3) for v in watch.at])
+            return "moved"
         grip = float(self.port.arm_state().get(GRIPPER, 0.0))
         look = await self.eyes.look("grab_check", holding=True)
         tu, tv = goal.tols()
         still = [d for d in look.items("wrist", cfg, cat)
                  if abs(d.point(goal.point)[0] - goal.u) <= 2 * tu and abs(d.point(goal.point)[1] - goal.v) <= 2 * tv]
-        ok = grip > cfg.goals[cat].holding_min and not still
+        ok = err is None and grip > cfg.goals[cat].holding_min and not still
+        verdict = await self._ask_judge(look, cat)
+        if verdict is not None:
+            # the judge decides; the gripper only vetoes a 'held' when it closed fully on nothing
+            jok = verdict.holding != "none" and grip > self.settings.script.vla.gripper_empty_max
+            if jok != ok:
+                self.log.event("judge_overrides", local_ok=ok, judge_ok=jok, gripper=round(grip, 1))
+            ok = jok
+            if not ok and verdict.target != "none":
+                self.log.event("grab_pushed", category=cat, at=verdict.target)
+                return "moved"
         self.eyes.snap(look, "grab_check", f"grab {cat}: gripper {grip:.1f} (holding > {cfg.goals[cat].holding_min}), "
                        f"item still at goal: {bool(still)} -> {'OK' if ok else 'MISSED'}", goal)
-        self.log.event("grab_result", ok=ok, gripper=round(grip, 1), still_seen=bool(still),
+        self.log.event("grab_result", ok=ok, gripper=round(grip, 1), still_seen=bool(still), error=err,
                        vla={k: out.get(k) for k in ("ended", "attempts", "duration_s", "max_gripper")})
         if not ok:
-            self._failed(target, "grab missed")
-            return False
+            # missed and the item is off the grab point but in view (wrist elsewhere, or front past the grab point)
+            if verdict is None and not still and grip <= cfg.goals[cat].holding_min and (
+                    look.items("wrist", cfg, cat) or watch.moved(look)):
+                self.log.event("grab_pushed", category=cat, at=None)
+                return "moved"
+            self._failed(target, "grab VLA" if err else "grab missed")
+            return "missed"
         if target in self.eyes.map.items:  # picked: its entry must not swallow a neighbour's sightings
             self.eyes.map.items.remove(target)
         self.stats["grab_ok"] += 1
-        return True
+        return "ok"
+
+    async def _ask_judge(self, look: Look, cat: str) -> Any:
+        """The judge's verdict on the grab_check frames, or None (no judge, error, timeout): the local check stands."""
+        if self.judge is None:
+            return None
+        t0 = time.monotonic()
+        try:
+            v = await asyncio.wait_for(asyncio.to_thread(self.judge.after_grab, look.images, cat),
+                                       self.cfg.judge_timeout_s)
+        except Exception as e:  # noqa: BLE001  no network / no key / spend cap / timeout: fall back
+            self.log.event("judge", error=f"{type(e).__name__}: {e}", s=round(time.monotonic() - t0, 1))
+            return None
+        self.log.event("judge", s=round(time.monotonic() - t0, 1), holding=v.holding, target=v.target,
+                       reason=v.reason, spent_usd=round(float(getattr(self.judge, "spent", 0.0)), 4))
+        return v
+
+    async def _reposition(self, target: Any, cat: str) -> bool:
+        """Arm back to the start pose, find the pushed item (wrist first, else front), bring it to the grab goal."""
+        cfg = self.cfg
+        goal = cfg.goals[cat].grab
+        await self._step(f"reposition on {cat}")
+        await self._pose()
+        known = {id(s) for s in self.eyes.map.items}
+        look = await self.eyes.look("reposition")
+        # a new sighting of this category now is the pushed target itself: no second map entry to chase later
+        self.eyes.map.items = [s for s in self.eyes.map.items if id(s) in known or s.category != target.category]
+        if not look.items("wrist", cfg, cat):
+            xs = [to_world(look.pose, p) for d in look.items("front", cfg, cat)
+                  if (p := floor_pos(d, self.eyes.cams)) is not None]
+            if not xs:
+                self.log.event("reposition", status="not_found")
+                return False
+            target.xy = min(xs, key=lambda xy: math.dist(xy, target.xy))
+            gbase = self.eyes.cams["wrist"].ground(goal.u, goal.v, goal.z) or (0.25, 0.0)
+            res = await approach_item(self.eyes, target, gbase)
+            if res["status"] != "handoff":
+                self.log.event("reposition", status=res["status"])
+                return False
+        sres = await pixel_servo(self.eyes, goal, track(cat, "wrist", goal, cfg), f"regrab_{cat}")
+        self.log.event("reposition", status=sres["status"], rounds=sres["rounds"])
+        return sres["status"] == "at_goal"
 
     async def deliver(self, target: Any, cat: str) -> None:
         cfg = self.cfg

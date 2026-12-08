@@ -44,6 +44,11 @@ def boxes(p: Perception) -> list[Detection]:
     return list(getattr(p.frame, "boxes", None) or []) if p.frame is not None else []
 
 
+# Smooth base: speed ramps up at most this fast; drive_straight also brakes along sqrt(2 a d) instead of in one tick.
+ACCEL_M_S2 = 0.15
+ACCEL_WZ_DEG_S2 = 60.0
+
+
 def _clamp(v: float, lim: float) -> float:
     return max(-lim, min(lim, v))
 
@@ -51,12 +56,13 @@ def _clamp(v: float, lim: float) -> float:
 async def turn_to(port: MotionPort, yaw: float, cfg: CircleConfig, tol_deg: float | None = None) -> Perception:
     tol = cfg.yaw_tol_deg if tol_deg is None else tol_deg
     p = port.latest()
+    wz = 0.0
     for _ in range(int(4 * 360 / max(1.0, tol))):
         err = wrap(yaw - p.odom.yaw)
         if abs(math.degrees(err)) <= tol:
             return p
-        wz = _clamp(math.degrees(cfg.k_yaw * err), cfg.scan_wz_deg_s)
-        wz = math.copysign(max(abs(wz), cfg.min_wz_deg_s), wz)
+        target = _clamp(math.degrees(cfg.k_yaw * err), cfg.scan_wz_deg_s)
+        wz = math.copysign(max(cfg.min_wz_deg_s, min(abs(target), abs(wz) + ACCEL_WZ_DEG_S2 * port.dt)), target)
         p = await port.act(0.0, 0.0, wz)
     raise NavError("turn did not converge")
 
@@ -70,6 +76,7 @@ async def drive_straight(port: MotionPort, distance: float, speed: float) -> Per
     t0: float | None = None
     limit = abs(distance) / max(1e-3, speed) * 3 + 5
     blocked = 0
+    v = 0.0
     while True:
         done = (p.odom.x - start[0]) * math.cos(yaw) + (p.odom.y - start[1]) * math.sin(yaw)
         rem = distance - done
@@ -80,7 +87,9 @@ async def drive_straight(port: MotionPort, distance: float, speed: float) -> Per
         blocked = blocked + 1 if "keep_in_stop" in p.guard_reasons else 0
         if blocked > 5:
             raise NavError(f"keep-in boundary reached ({rem:+.3f} m left)")
-        v = math.copysign(min(speed, max(0.01, abs(rem) / max(port.dt, 1e-3))), rem)
+        v = min(speed, abs(v) + ACCEL_M_S2 * port.dt,
+                max(0.01, min(abs(rem) / max(port.dt, 1e-3), math.sqrt(2 * ACCEL_M_S2 * abs(rem)))))
+        v = math.copysign(v, rem)
         p = await port.act(v, 0.0, 0.0)
         if t0 is None:
             t0 = p.t

@@ -121,6 +121,7 @@ class VlaSkill:
         arm = port.arm_state()
         max_grip = float(arm.get(GRIPPER, 0.0))
         tries: list[dict[str, Any]] = []
+        abort = parameters.get("abort")  # optional callable: a reason to stop the VLA now (servo: item pushed away)
         end, policy, rule = None, None, None
         for attempt in range(1, vcfg.max_attempts + 1):
             if attempt > 1:  # not near home after attempt_timeout_s: arm back home, run the VLA again
@@ -132,20 +133,26 @@ class VlaSkill:
             t0 = _now(port)
             end = None
             arm = port.arm_state()
-            while end is None:
-                t = _now(port) - t0
-                end = rule.update(t, arm)
-                if end is not None:
-                    break
-                targets = policy.step(t, arm) or {}
-                await port.act(0.0, 0.0, 0.0, arm=targets)  # base forced to zero during the VLA
-                arm = port.arm_state()
-                max_grip = max(max_grip, float(arm.get(GRIPPER, 0.0)))
-                ctx.report_progress(min(0.95, 0.05 + t / vcfg.attempt_timeout_s),
-                                    f"VLA: {instruction} ({t:.0f} s, attempt {attempt})")
+            try:
+                while end is None:
+                    t = _now(port) - t0
+                    end = rule.update(t, arm)
+                    if end is None and abort is not None and abort():
+                        end = "aborted"
+                    if end is not None:
+                        break
+                    targets = policy.step(t, arm) or {}
+                    await port.act(0.0, 0.0, 0.0, arm=targets)  # base forced to zero during the VLA
+                    arm = port.arm_state()
+                    max_grip = max(max_grip, float(arm.get(GRIPPER, 0.0)))
+                    ctx.report_progress(min(0.95, 0.05 + t / vcfg.attempt_timeout_s),
+                                        f"VLA: {instruction} ({t:.0f} s, attempt {attempt})")
+            finally:
+                if hasattr(policy, "close"):  # the RTC engine's background thread
+                    policy.close()
             tries.append({"ended": end, "duration_s": round(_now(port) - t0, 2),
                           "end_from_home_deg": round(rule.distance(arm), 1), "max_away_deg": round(rule.max_away, 1)})
-            if end == "home":
+            if end in ("home", "aborted"):
                 break
         assert rule is not None
         gripper = float(arm.get(GRIPPER, 0.0))
