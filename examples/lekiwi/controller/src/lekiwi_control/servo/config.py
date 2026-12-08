@@ -44,7 +44,10 @@ class OwlConfig(BaseModel):
         "red marker": ("red_marker", 0.3), "blue marker": ("blue_marker", 0.3), "screw": ("screw", 0.15),
         "screwdriver": ("big_screwdriver", 0.3), "box cutter": ("tool_cutter", 0.25),
         "white mesh trash bin": ("white_bin", 0.4), "green plastic box": ("green_box", 0.3),
-        "blue plastic box": ("blue_box", 0.3)})
+        "blue plastic box": ("blue_box", 0.3),
+        # the arena's stand feet: OWLv2 calls the bolt on a stand's pole `screw` (0.33, real run 2026-12-09 03:38);
+        # not an item, only used to drop screws on or above a foot (stand_margin, stand_above)
+        "black tripod foot": ("stand", 0.10), "black plastic stand base": ("stand", 0.10)})
 
 
 class PixelGoal(BaseModel):
@@ -144,11 +147,23 @@ class ServoConfig(BaseModel):
         "green_box": ColourBox(lo=(22, 55, 110), hi=(36, 170, 240)),
         "blue_box": ColourBox(lo=(95, 140, 90), hi=(107, 255, 240))})
     colour_min_area: float = Field(0.015, gt=0)
+    # a screw box this close to a stand foot box, or above it (up to stand_above), is the foot or the bolt on its pole
+    # (real runs 2026-12-09: pole bolts 0.07-0.16 above the foot's top as `screw` 0.24-0.36)
+    stand_margin: float = Field(0.03, ge=0)
+    stand_above: float = Field(0.25, ge=0)
+    stand_max_w: float = Field(0.15, gt=0)               # wider `stand` boxes are not one foot (OWLv2 also boxes whole walls)
+    # before a VLA place into a colour box: the wrist must see it (it does in 7 of 8 sampled screw / tool demo place
+    # starts; real run 2026-12-09: the front top-edge goal let a place start ~0.4 m out and the tool fell outside)
+    place_wrist_creeps: int = Field(4, ge=0)             # forward steps at most until it does (then place anyway)
+    place_creep_m: float = Field(0.03, gt=0)
     merge_radius_m: float = Field(0.10, gt=0)            # map: sightings this close are one object
     box_keepout_m: float = Field(0.25, ge=0)             # map: items this close to a known box are in it: never grabbed
     push_m: float = Field(0.12, gt=0)                    # VLA grab: target this far past the grab point = pushed away
     push_watch_s: float = Field(0.05, ge=0)              # VLA grab: pause between front glances; 0 = no push watch
     judge_timeout_s: float = Field(15.0, gt=0)           # Claude judge (--judge): no answer by then = local check
+    field_checks: int = Field(2, ge=0)                   # judge: before ending on an empty field, ask this often
+    field_check_stop_m: float = Field(0.30, gt=0)        # ... then drive to this far from what it saw (OWL sees it
+    field_check_max_m: float = Field(0.60, gt=0)         # closer) but at most this far, and sweep again
     regrab_max: int = Field(2, ge=0)                     # pushed away: reposition the base and grab again this often
     max_failures: int = Field(2, ge=1)                   # grab attempts per item before it is skipped
     backoff_m: float = Field(0.15, ge=0)                 # after a grab / place: back straight this far first

@@ -8,6 +8,8 @@
    goals.<category>.holding_min AND the wrist no longer sees the item at the goal;
 5. back out, find the box of that category, approach it, front pixel servo to the place goal;
 6. VLA place (fails -> gripper opened where it is), back out, back to the centre.
+With a Claude judge (--judge): it also decides the grab check (4), checks every place (outside the box: the item goes
+back on the map) and, before the mission ends on an empty field, looks at the last sweep for anything OWL missed.
 
 The arm stays at the lekiwi-comp start pose (`pose`) the whole time: the views then match the demos and the VLA starts
 where its demos started. Items that failed `max_failures` times are skipped. Ends when `scan.empty_sweeps` full
@@ -24,13 +26,25 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..core.errors import Conflict
+from ..geometry2d import to_frame
 from ..navigation.motion import NavError, return_to_centre
 from ..skills.arm import ArmPoseSkill
 from ..skills.base import SkillContext, SkillError
 from ..skills.vla import GRIPPER, VlaSkill
 from .config import ServoConfig
-from .servo import Eyes, Look, ServoError, approach_box, approach_item, drive, pixel_servo, track, turn_by
-from .vision import floor_pos, to_world
+from .servo import (
+    Eyes,
+    Look,
+    ServoError,
+    approach_box,
+    approach_item,
+    drive,
+    move,
+    pixel_servo,
+    track,
+    turn_by,
+)
+from .vision import Sighting, colour_boxes, floor_pos, to_world
 
 PUSH_FAR_M = 0.6  # farther than this from the grab point: another item, not the pushed target
 
@@ -84,8 +98,10 @@ class ServoMission:
         self.clock = clock
         self.limit = time_limit_s or cfg.time_limit_s
         self.stats: dict[str, Any] = {"sorted": 0, "grab_attempts": 0, "grab_ok": 0, "place_attempts": 0,
-                                      "place_ok": 0, "skipped": 0, "sweeps": 0, "errors": 0}
+                                      "place_ok": 0, "place_outside": 0, "skipped": 0, "sweeps": 0, "errors": 0,
+                                      "field_checks": 0}
         self.blocked: set[str] = set()  # categories whose box could not be found: their items are left
+        self.sweep_views: list[tuple[Any, Any]] = []  # (pose, front image) of every stop of the last sweep
 
     # ------------------------------------------------------------------ helpers
     def _ctx(self, action: str) -> SkillContext:
@@ -157,6 +173,9 @@ class ServoMission:
                         empty += 1
                         self.log.event("empty_sweep", count=empty)
                         if empty >= self.cfg.scan.empty_sweeps:
+                            if await self._field_check():
+                                empty = 0
+                                continue
                             end = "field_empty"
                             break
                         continue
@@ -193,8 +212,10 @@ class ServoMission:
         self.stats["sweeps"] += 1
         await self._step("sweep")
         n = int(math.ceil(360 / self.cfg.scan.step_deg))
+        self.sweep_views = []
         for k in range(n):
             look = await self.eyes.look(f"sweep{k}")
+            self.sweep_views.append((look.pose, look.images["front"]))
             cands = self._candidates()
             self.eyes.snap(look, f"sweep{k}", f"sweep {k + 1}/{n}: {len(cands)} unsorted item(s) on the map, boxes "
                            f"{sorted(self.eyes.map.boxes)}")
@@ -323,18 +344,63 @@ class ServoMission:
 
     async def _ask_judge(self, look: Look, cat: str) -> Any:
         """The judge's verdict on the grab_check frames, or None (no judge, error, timeout): the local check stands."""
+        return await self._ask("after_grab", look.images, cat)
+
+    async def _ask(self, what: str, *args: Any, timeout_s: float | None = None) -> Any:
+        """judge.<what>(*args) in a thread, or None (no judge, error, timeout): the caller's local rule stands."""
         if self.judge is None:
             return None
         t0 = time.monotonic()
         try:
-            v = await asyncio.wait_for(asyncio.to_thread(self.judge.after_grab, look.images, cat),
-                                       self.cfg.judge_timeout_s)
+            v = await asyncio.wait_for(asyncio.to_thread(getattr(self.judge, what), *args),
+                                       timeout_s or self.cfg.judge_timeout_s)
         except Exception as e:  # noqa: BLE001  no network / no key / spend cap / timeout: fall back
-            self.log.event("judge", error=f"{type(e).__name__}: {e}", s=round(time.monotonic() - t0, 1))
+            self.log.event("judge", ask=what, error=f"{type(e).__name__}: {e}", s=round(time.monotonic() - t0, 1))
             return None
-        self.log.event("judge", s=round(time.monotonic() - t0, 1), holding=v.holding, target=v.target,
-                       reason=v.reason, spent_usd=round(float(getattr(self.judge, "spent", 0.0)), 4))
+        self.log.event("judge", ask=what, s=round(time.monotonic() - t0, 1), **v.model_dump(),
+                       spent_usd=round(float(getattr(self.judge, "spent", 0.0)), 4))
         return v
+
+    async def _place_check(self, cat: str, box: str) -> bool:
+        """After a VLA place (backed off, arm at the start pose): False when the judge sees the item outside the box.
+        It goes back on the map where the judge saw it, pinned: the box keep-out would hide an item next to a box."""
+        if self.judge is None:
+            return True
+        look = await self.eyes.look("place_check")
+        v = await self._ask("after_place", look.images, cat, box)
+        if v is None or v.result != "outside":
+            return True
+        self.stats["place_outside"] += 1
+        p = self.eyes.cams["front"].ground(v.u, v.v, 0.0) if 0 <= v.u <= 1 and 0 <= v.v <= 1 else None
+        xy = to_world(look.pose, p) if p is not None else None
+        if xy is not None:
+            label = next(lbl for lbl, c in self.cfg.items.items() if c == cat)
+            self.eyes.map.items.append(Sighting("item", label, cat, xy, pinned=True))
+        self.eyes.snap(look, "place_outside", f"judge: the {cat} fell outside the {box}: {v.reason}")
+        self.log.event("place_outside", category=cat, box=box, xy=None if xy is None else [round(c, 3) for c in xy])
+        return False
+
+    async def _field_check(self) -> bool:
+        """Before ending on an empty field, the judge looks at the last sweep's front views (OWL misses small screws
+        from afar). True: it saw an item and the robot drove toward it; sweep again from there."""
+        if self.judge is None or self.stats["field_checks"] >= self.cfg.field_checks or not self.sweep_views:
+            return False
+        self.stats["field_checks"] += 1
+        v = await self._ask("field_left", [img for _, img in self.sweep_views],
+                            timeout_s=2 * self.cfg.judge_timeout_s)  # one turn of images: a longer answer
+        if v is None or v.object == "none" or not 0 <= v.view < len(self.sweep_views):
+            return False
+        p = self.eyes.cams["front"].ground(v.u, v.v, 0.0) if 0 <= v.u <= 1 and 0 <= v.v <= 1 else None
+        if p is None:  # above the horizon: not on the floor
+            return False
+        xy = to_world(self.sweep_views[v.view][0], p)
+        rel = to_frame(self.port.latest().odom, xy)
+        dist = min(self.cfg.field_check_max_m, max(0.0, math.hypot(*rel) - self.cfg.field_check_stop_m))
+        self.log.event("field_check", object=v.object, view=v.view, xy=[round(c, 3) for c in xy],
+                       drive_m=round(dist, 3), reason=v.reason)
+        await self._step(f"judge: a {v.object} left, drive {dist:.2f} m toward it")
+        await move(self.port, dist, math.atan2(rel[1], rel[0]), self.cfg)
+        return True
 
     async def _reposition(self, target: Any, cat: str) -> bool:
         """Arm back to the start pose, find the pushed item (wrist first, else front), bring it to the grab goal."""
@@ -361,6 +427,22 @@ class ServoMission:
         sres = await pixel_servo(self.eyes, goal, track(cat, "wrist", goal, cfg), f"regrab_{cat}")
         self.log.event("reposition", status=sres["status"], rounds=sres["rounds"])
         return sres["status"] == "at_goal"
+
+    async def _wrist_on_box(self, label: str) -> None:
+        """Creep forward until the wrist sees the box's colour, as at the demos' place starts. The front goal (the
+        box's top edge, near the camera's height) barely moves with distance. Boxes without a colour: no check."""
+        cfg = self.cfg
+        if label not in cfg.colour_boxes:
+            return
+        for k in range(cfg.place_wrist_creeps + 1):
+            look = await self.eyes.look(f"place_wrist{k}", holding=True)
+            if any(d.label == label for d in colour_boxes(look.images["wrist"], "wrist", cfg, set())):
+                self.log.event("place_wrist", box=label, status="seen", creeps=k)
+                return
+            if k < cfg.place_wrist_creeps:
+                await drive(self.port, cfg.place_creep_m, self.port.cfg.back_speed_m_s)
+        self.eyes.snap(look, "place_wrist_unseen", f"place: the wrist never saw the {label}")
+        self.log.event("place_wrist", box=label, status="unseen", creeps=cfg.place_wrist_creeps)
 
     async def deliver(self, target: Any, cat: str) -> None:
         cfg = self.cfg
@@ -389,13 +471,14 @@ class ServoMission:
             await drive(self.port, -cfg.backoff_m, self.port.cfg.back_speed_m_s)
             await self._pose()
             return
+        await self._wrist_on_box(label)
         self.stats["place_attempts"] += 1
         await self._step(f"VLA place {cat} ({res['status']})")
         params = {"station": cat}
+        placed = False
         try:
             out = await VlaSkill("place", self.settings).run(self._ctx("place"), params)
-            self.stats["place_ok"] += 1
-            self.stats["sorted"] += 1
+            placed = True
             self.log.event("place_result", ok=True, at_goal=res["status"] == "at_goal",
                            vla={k: out.get(k) for k in ("ended", "attempts", "duration_s", "max_gripper")})
         except SkillError as e:
@@ -403,3 +486,6 @@ class ServoMission:
             await self._release_if_holding()
         await drive(self.port, -cfg.backoff_m, self.port.cfg.back_speed_m_s)
         await self._pose()
+        if placed and await self._place_check(cat, label):
+            self.stats["place_ok"] += 1
+            self.stats["sorted"] += 1

@@ -34,9 +34,12 @@ class Det:
 def typed(raw: list[dict[str, Any]], cam: str, cfg: ServoConfig) -> list[Det]:
     """Detector output -> Det, without the robot's own parts: the gripper (wrist: right of wrist_mask_u_min; front:
     above the floor line, where nothing standing on the floor has its bottom edge), whose bolts OWLv2 calls
-    `screw`; and without an item box lying inside a larger item of another class (real run 2026-12-09: the red
+    `screw`; without a screw on an arena stand foot or the bolt on its pole above (OWLv2 `stand`, real run
+    2026-12-09); and without an item box lying inside a larger item of another class (real run 2026-12-09: the red
     marker's cap as `screw`)."""
     out = []
+    stands = [b for d in raw if d["label"] == "stand"
+              and (b := tuple(float(x) for x in d["box"]))[2] - b[0] <= cfg.stand_max_w]
     for d in raw:
         lbl = d["label"]
         if lbl in cfg.items:
@@ -47,11 +50,18 @@ def typed(raw: list[dict[str, Any]], cam: str, cfg: ServoConfig) -> list[Det]:
             continue
         box = tuple(float(x) for x in d["box"])
         if (cam == "wrist" and kind == "item" and (box[0] + box[2]) / 2 >= cfg.wrist_mask_u_min) or \
-                (cam == "front" and box[3] < cfg.front_floor_v_min):
+                (cam == "front" and box[3] < cfg.front_floor_v_min) or \
+                (kind == "item" and cat == "screws" and any(_touches(box, (s[0], s[1] - cfg.stand_above, s[2], s[3]), cfg.stand_margin)
+                                          for s in stands)):
             continue
         out.append(Det(cam, lbl, float(d.get("score", 1.0)), box, kind, cat))
     return [d for d in out if not any(o.kind == "item" == d.kind and o.label != d.label and area(o.box) > 2 * area(d.box)
                                       and _inside(d.box, o.box) for o in out)]
+
+
+def _touches(a: tuple[float, ...], b: tuple[float, ...], margin: float) -> bool:
+    """Box a overlaps box b grown by margin on every side."""
+    return a[0] < b[2] + margin and a[2] > b[0] - margin and a[1] < b[3] + margin and a[3] > b[1] - margin
 
 
 def _inside(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
@@ -186,6 +196,7 @@ class Sighting:
     n: int = 1
     failures: int = 0
     done: bool = False          # item: sorted / given up / picked
+    pinned: bool = False        # put there by the judge (fell next to a box): the box keep-out does not hide it
 
 
 @dataclass
@@ -216,8 +227,8 @@ class WorldMap:
 
     def candidates(self) -> list[Sighting]:
         # per-frame `in_container` needs the box in the same camera; this also covers items seen without their box
-        return [s for s in self.items if not s.done and all(
-            math.dist(s.xy, b.xy) > self.cfg.box_keepout_m for b in self.boxes.values())]
+        return [s for s in self.items if not s.done and (s.pinned or all(
+            math.dist(s.xy, b.xy) > self.cfg.box_keepout_m for b in self.boxes.values()))]
 
     def nearest(self, pose: Pose2) -> Sighting | None:
         c = self.candidates()
