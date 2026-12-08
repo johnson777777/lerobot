@@ -85,11 +85,13 @@ def colour_boxes(img: np.ndarray, cam: str, cfg: ServoConfig, have: set[str]) ->
             hsv = cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_RGB2HSV)
         m = cv2.inRange(hsv, np.array(rng.lo, np.uint8), np.array(rng.hi, np.uint8))
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-        n, _, stats, _ = cv2.connectedComponentsWithStats(m)
-        if n <= 1:
+        _, _, stats, _ = cv2.connectedComponentsWithStats(m)
+        blobs = stats[1:]
+        if cam == "front":  # a box stands on the floor (real run 2026-12-09: a beige wall above it as green_box)
+            blobs = blobs[blobs[:, 1] + blobs[:, 3] >= cfg.front_floor_v_min * h]
+        if not len(blobs):
             continue
-        k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        x, y, bw, bh, a = (int(v) for v in stats[k])
+        x, y, bw, bh, a = (int(v) for v in blobs[int(np.argmax(blobs[:, cv2.CC_STAT_AREA]))])
         if a < cfg.colour_min_area * h * w:
             continue
         out.append(Det(cam, label, 0.5, (x / w, y / h, (x + bw) / w, (y + bh) / h), "container", cfg.containers[label]))
@@ -160,6 +162,22 @@ def floor_pos(det: Det, cams: dict[str, Pinhole]) -> tuple[float, float] | None:
     return cams[det.cam].ground(u, v, 0.0)
 
 
+def box_middle(det: Det, cams: dict[str, Pinhole]) -> tuple[tuple[float, float], float | None] | None:
+    """Front container -> (its middle on the floor in the base frame, its radius or None when cut off at a side): half
+    its width behind the near edge, along the camera ray. The near edge alone hid a screw lying 16 cm in front of the
+    white bin (real run 2026-12-09: the bin's keep-out circle was centred on its near edge)."""
+    p = floor_pos(det, cams)
+    if p is None:
+        return None
+    cam = cams[det.cam]
+    c = (float(cam.t[1]), -float(cam.t[0]))  # camera on the floor plan: forward, left
+    rng = math.dist(p, c)
+    r = (det.box[2] - det.box[0]) * cam.w * rng / cam.f / 2
+    k = (rng + r) / max(rng, 1e-6)
+    mid = (c[0] + (p[0] - c[0]) * k, c[1] + (p[1] - c[1]) * k)
+    return mid, (r if det.box[0] > 0.01 and det.box[2] < 0.99 else None)
+
+
 def to_world(pose: Pose2, p: tuple[float, float]) -> tuple[float, float]:
     return from_frame(pose, p)
 
@@ -197,6 +215,14 @@ class Sighting:
     failures: int = 0
     done: bool = False          # item: sorted / given up / picked
     pinned: bool = False        # put there by the judge (fell next to a box): the box keep-out does not hide it
+    r: float = 0.0              # container: radius (mean over the sightings not cut off at a side, rn of them)
+    rn: int = 0
+
+
+def _merge(s: Sighting, xy: tuple[float, float], hits: int) -> None:
+    n = s.n + hits  # running mean, weighted by frames
+    s.xy = ((s.xy[0] * s.n + xy[0] * hits) / n, (s.xy[1] * s.n + xy[1] * hits) / n)
+    s.n = n
 
 
 @dataclass
@@ -207,28 +233,31 @@ class WorldMap:
     items: list[Sighting] = field(default_factory=list)
     boxes: dict[str, Sighting] = field(default_factory=dict)
 
-    def add(self, det: Det, xy: tuple[float, float]) -> Sighting:
+    def add(self, det: Det, xy: tuple[float, float], hits: int = 1, r: float | None = None) -> Sighting:
+        """hits: frames behind the detection (a still look confirms scan.frames, a glance on the move 1); container:
+        xy its middle, r its radius (None: unknown from this sighting)."""
         if det.kind == "container":
             s = self.boxes.get(det.label)
             if s is None:
-                s = self.boxes[det.label] = Sighting("container", det.label, det.category, xy)
-            else:  # running mean
-                s.xy = ((s.xy[0] * s.n + xy[0]) / (s.n + 1), (s.xy[1] * s.n + xy[1]) / (s.n + 1))
-                s.n += 1
+                s = self.boxes[det.label] = Sighting("container", det.label, det.category, xy, n=hits)
+            else:
+                _merge(s, xy, hits)
+            if r is not None:
+                s.r, s.rn = (s.r * s.rn + r * hits) / (s.rn + hits), s.rn + hits
             return s
         for s in self.items:
             if s.category == det.category and math.dist(s.xy, xy) <= self.cfg.merge_radius_m:
-                s.xy = ((s.xy[0] * s.n + xy[0]) / (s.n + 1), (s.xy[1] * s.n + xy[1]) / (s.n + 1))
-                s.n += 1
+                _merge(s, xy, hits)
                 return s
-        s = Sighting("item", det.label, det.category, xy)
+        s = Sighting("item", det.label, det.category, xy, n=hits)
         self.items.append(s)
         return s
 
     def candidates(self) -> list[Sighting]:
-        # per-frame `in_container` needs the box in the same camera; this also covers items seen without their box
-        return [s for s in self.items if not s.done and (s.pinned or all(
-            math.dist(s.xy, b.xy) > self.cfg.box_keepout_m for b in self.boxes.values()))]
+        # per-frame `in_container` needs the box in the same camera; this also covers items seen without their box.
+        # Glances count one frame each: as many as one still look needs before an item is a target.
+        return [s for s in self.items if not s.done and (s.pinned or (s.n >= self.cfg.scan.frames and all(
+            math.dist(s.xy, b.xy) > b.r + self.cfg.box_keepout_m for b in self.boxes.values())))]
 
     def nearest(self, pose: Pose2) -> Sighting | None:
         c = self.candidates()

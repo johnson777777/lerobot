@@ -17,6 +17,7 @@ import asyncio
 import json
 import math
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,11 +34,13 @@ from .vision import (
     WorldMap,
     annotate,
     area,
+    box_middle,
     colour_boxes,
     confirm,
     floor_item,
     floor_pos,
     in_container,
+    iou,
     jacobian,
     to_world,
     typed,
@@ -57,11 +60,14 @@ class RunLog:
     def __init__(self, root: str | Path | None) -> None:
         self.dir = Path(root) if root else None
         self.n = 0
+        self.recent: deque[dict[str, Any]] = deque(maxlen=300)  # for the dashboard
+        self.look: Any = None                                   # the last Look (dashboard)
         if self.dir is not None:
             self.dir.mkdir(parents=True, exist_ok=True)
 
     def event(self, kind: str, **data: Any) -> None:
         rec = {"t": round(time.time(), 3), "kind": kind, **data}
+        self.recent.append(json.loads(json.dumps(rec, default=str)))
         print(f"[servo] {kind}: {json.dumps(data, default=str)}", flush=True)
         if self.dir is not None:
             with open(self.dir / "events.jsonl", "a") as f:
@@ -119,6 +125,8 @@ class Eyes:
         self.port, self.detector, self.cfg, self.log = port, detector, cfg, log
         self.cams = {k: Pinhole(v) for k, v in cfg.cameras.items()}
         self.map = WorldMap(cfg)
+        self.past: deque[tuple[Pose2, bool, list[Det]]] = deque(maxlen=cfg.scan.own_history)
+        self.own: dict[bool, list[Det]] = {False: [], True: []}  # robot parts found so far, per arm state
 
     async def _detect(self) -> tuple[Pose2, dict[str, np.ndarray], list[Det]]:
         """The newest frame pair, its odometry pose (taken together, before detecting) and its detections."""
@@ -138,10 +146,46 @@ class Eyes:
         front += colour_boxes(images["front"], "front", self.cfg, {d.label for d in front if d.kind == "container"})
         return pose, images, front + typed(raw[1], "wrist", self.cfg)
 
-    def _seen(self, look: Look, holding: bool) -> Look:
+    def _seen(self, look: Look, holding: bool, hits: int) -> Look:
+        look.dets = self._not_own(look, holding)
+        self.log.look = look
         self.log.show(look.dets, look.items("front", self.cfg) + look.items("wrist", self.cfg))
-        self._remember(look, holding)
+        self._remember(look, holding, hits)
         return look
+
+    def _not_own(self, look: Look, holding: bool) -> list[Det]:
+        """Drops detections that move with the base: parts of the robot (real runs 2026-12-09: the raised gripper in
+        the front camera read as green_box and chased for a minute; a wrist `screw` at the same pixel in three places
+        of the arena). Once found, such a box is dropped for the rest of the mission (per arm state)."""
+        c, own = self.cfg.scan, self.own[holding]
+
+        def same(a: Det, b: Det) -> bool:
+            return a.cam == b.cam and a.label == b.label and iou(a.box, b.box) >= c.own_iou
+
+        def on_robot(d: Det, o: Det, then: Pose2) -> bool:
+            """d now, o at pose `then`: does it fit 'fixed on the robot' clearly better than 'fixed on the floor'?"""
+            if d.box[3] >= 0.98 or o.box[3] >= 0.98:  # bottom cut off (a box filling the view): no floor point
+                return False
+            a, b = floor_pos(d, self.cams), floor_pos(o, self.cams)
+            if a is None or b is None:  # above the horizon, not on the floor: same pixels while the base moved
+                return (math.hypot(then.x - look.pose.x, then.y - look.pose.y) >= c.own_moved_m
+                        or abs(math.degrees(wrap(then.yaw - look.pose.yaw))) >= c.own_moved_deg)
+            floor = to_frame(look.pose, to_world(then, b))  # where it would be now, lying still on the floor
+            # driving straight at a box keeps its pixel box alike: the base must have moved that point own_moved_m
+            return math.dist(b, floor) >= c.own_moved_m and math.dist(a, b) < math.dist(a, floor) / 3
+
+        keep = []
+        for d in look.dets:
+            if any(same(d, o) for o in own):
+                continue
+            if any(h == holding and any(same(d, o) and on_robot(d, o, p) for o in dets) for p, h, dets in self.past):
+                own.append(d)
+                self.log.event("own_part", cam=d.cam, label=d.label, box=[round(v, 3) for v in d.box],
+                               holding=holding)
+                continue
+            keep.append(d)
+        self.past.append((look.pose, holding, look.dets))
+        return keep
 
     async def look(self, tag: str, holding: bool = False) -> Look:
         """Base still (settle), detections confirmed over scan.frames frame pairs."""
@@ -154,23 +198,30 @@ class Eyes:
                 await self.port.act(0.0, 0.0, 0.0)
             _, images, dets = await self._detect()
             frames.append(dets)
-        return self._seen(Look(self.port.latest().odom, confirm(frames), images), holding)
+        return self._seen(Look(self.port.latest().odom, confirm(frames), images), holding, c.frames)
 
     async def glance(self, holding: bool = False) -> Look:
         """One frame pair while the base may be moving (no settle, no confirmation): for tracking on the move."""
         pose, images, dets = await self._detect()
-        return self._seen(Look(pose, dets, images), holding)
+        return self._seen(Look(pose, dets, images), holding, 1)
 
-    def _remember(self, look: Look, holding: bool) -> None:
+    def _remember(self, look: Look, holding: bool, hits: int) -> None:
         for d in look.dets:
             if d.kind == "container":
                 if d.cam != "front" or d.box[3] >= self.cfg.approach.box_far_v:
                     continue  # bottom edge cut off: no floor position
             elif holding or d not in look.items(d.cam, self.cfg):
                 continue
-            p = floor_pos(d, self.cams)
-            if p is not None:
-                self.map.add(d, to_world(look.pose, p))
+            r = None
+            if d.kind == "container":
+                m = box_middle(d, self.cams)
+                p, r = m if m is not None else (None, None)
+            else:
+                p = floor_pos(d, self.cams)
+            xy = to_world(look.pose, p) if p is not None else None
+            # beyond the arena (2026-12-09: `screw` on room furniture through the arena's open side, mapped 3 m out)
+            if xy is not None and math.hypot(*xy) <= self.cfg.map_max_m:
+                self.map.add(d, xy, hits, r)
 
     def snap(self, look: Look, name: str, text: str, goal: PixelGoal | None = None, target: Det | None = None) -> None:
         self.log.snap(name, annotate(look.images, look.dets, text, self.cfg, goal, target))
@@ -288,6 +339,41 @@ def track(category: str | None, cam: str, goal: PixelGoal, cfg: ServoConfig,
         return best
 
     return pick
+
+
+async def spin_scan(eyes: Eyes, found: Callable[[], bool], view_deg: float) -> tuple[bool, list[Look]]:
+    """Turn left at scan.spin_wz_deg_s without stopping, detecting on every new frame pair, until found() or one full
+    turn. Returns (found, a look every view_deg turned: for the judge's field check)."""
+    port, c = eyes.port, eyes.cfg.scan
+    t0, last = port.latest().t, port.latest().odom.yaw
+    turned = wz = 0.0
+    views: list[Look] = []
+    task: asyncio.Future | None = None
+    try:
+        while True:
+            if task is None:
+                task = asyncio.ensure_future(eyes.glance())
+            elif task.done():
+                look, task = task.result(), None
+                if turned >= len(views) * view_deg:
+                    views.append(look)
+                if found():
+                    return True, views
+            if turned >= 360.0:
+                return False, views
+            p = port.latest()
+            if p.t - t0 > 2 * 360.0 / c.spin_wz_deg_s + 5:
+                raise NavError(f"sweep turn stalled ({turned:.0f} deg turned)")
+            wz = min(c.spin_wz_deg_s, wz + ACCEL_WZ_DEG_S2 * port.dt)
+            p = await port.act(0.0, 0.0, wz)
+            turned += math.degrees(wrap(p.odom.yaw - last))
+            last = p.odom.yaw
+    finally:
+        if task is not None:
+            task.cancel()
+        while wz > 0.5:  # brake instead of stopping dead
+            wz = max(0.0, wz - ACCEL_WZ_DEG_S2 * port.dt)
+            await port.act(0.0, 0.0, wz)
 
 
 async def track_drive(eyes: Eyes, xy: tuple[float, float], update: Callable[[Look], Any], stop_m: float,

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 import time
 from pathlib import Path
@@ -61,6 +62,9 @@ def parse() -> argparse.Namespace:
     ap.add_argument("--judge-usd", type=float, default=5.0, help="Claude spend cap for this run (USD, estimate)")
     ap.add_argument("--gui", action="store_true",
                     help="live tuning panel: VLA inference (refill, RTC horizon, denoise steps), control rate, push watch")
+    ap.add_argument("--dashboard", type=int, nargs="?", const=8765, default=None, metavar="PORT",
+                    help="live web dashboard at http://localhost:PORT (default 8765): cameras, detections, map, "
+                         "stats, Claude's verdicts, events")
     ap.add_argument("--display_data", type=lambda v: v.lower() in ("1", "true", "yes"), default=False,
                     help="true: live front / wrist in Rerun with the detector's boxes")
     return ap.parse_args()
@@ -98,11 +102,13 @@ async def stream(backend: Any, frames_bgr: bool) -> None:
 
 
 class Recorder:
-    """front / wrist mp4 at 10 fps from the backend's newest frames (client frames are RGB: converted to BGR)."""
+    """front / wrist mp4 at 10 fps from the backend's newest frames (client frames are RGB: converted to BGR), and
+    `<stem>_poses.jsonl`: per front video frame its receive time and the newest odometry (scripts/measure_lag.py)."""
 
-    def __init__(self, backend: Any, stem: Path, frames_bgr: bool) -> None:
-        self.b, self.stem, self.bgr = backend, stem, frames_bgr
+    def __init__(self, backend: Any, stem: Path, frames_bgr: bool, port: Any = None) -> None:
+        self.b, self.stem, self.bgr, self.port = backend, stem, frames_bgr, port
         self.w: dict[str, Any] = {}
+        self.poses: Any = None
         self.task: asyncio.Task | None = None
 
     async def run(self) -> None:
@@ -120,6 +126,12 @@ class Recorder:
                     self.w[cam] = cv2.VideoWriter(f"{self.stem}_{cam}.mp4", cv2.VideoWriter_fourcc(*"mp4v"), 10.0,
                                                   (w, h))
                 self.w[cam].write(img)
+                if cam == "front" and self.port is not None:
+                    if self.poses is None:
+                        self.poses = open(f"{self.stem}_poses.jsonl", "w")  # noqa: SIM115  closed in close()
+                    p = self.port.latest()
+                    self.poses.write(json.dumps({"frame_t": fr[1], "odom_t": p.t, "x": p.odom.x, "y": p.odom.y,
+                                                 "yaw": p.odom.yaw}) + "\n")
             await asyncio.sleep(0.1)
 
     def start(self) -> None:
@@ -130,6 +142,8 @@ class Recorder:
             self.task.cancel()
         for w in self.w.values():
             w.release()
+        if self.poses is not None:
+            self.poses.close()
 
 
 def startup_check(backend: Any, detector: Any, cfg: ServoConfig, log: RunLog) -> None:
@@ -279,7 +293,7 @@ async def main(a: argparse.Namespace) -> int:
             return 2
         provider, port = armed
         if a.video:
-            rec = Recorder(backend, (log.dir or Path(".")) / "video", cfg.yolo.frames_bgr)
+            rec = Recorder(backend, (log.dir or Path(".")) / "video", cfg.yolo.frames_bgr, port)
             rec.start()
         settings = SkillSettings(rt.config.mock, categories=rt.categories, slots=None, script=rt.config.script,
                                  vla=rt._vla_provider)  # noqa: SLF001
@@ -297,6 +311,11 @@ async def main(a: argparse.Namespace) -> int:
             open_tuner(rt.config.script.smolvla, provider, port)
         mission = ServoMission(port, Eyes(port, detector, cfg, log), settings, cfg,
                                confirm=confirm if a.step else None, time_limit_s=a.time_limit, judge=judge)
+        if a.dashboard is not None:
+            from lekiwi_control.servo.dashboard import Dashboard  # noqa: PLC0415
+
+            dash = Dashboard(mission, provider, cfg.yolo.frames_bgr)
+            print(f"dashboard: http://localhost:{dash.start(a.dashboard)}")
         out = await mission.run()
         print(f"mission end: {out}" + (f", Claude judge ~${judge.spent:.3f}" if judge else ""))
         return 0 if out["end"] in ("field_empty", "time_limit") else 1

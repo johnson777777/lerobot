@@ -48,9 +48,11 @@ Then open http://localhost:3000/<org>/<dataset>/episode_0, for example http://lo
 cd examples/lekiwi/controller
 # full mission: --video saves mp4s to logs/servo/<time>/, --gui = native RTC knobs, --display_data true = Rerun with the OWL boxes; add --step to wait for Enter before every phase, --judge haiku to let Claude check each grab (needs ANTHROPIC_API_KEY)
 python scripts/run_servo.py --arm --policy /home/maxwell/fast/lerobot/outputs/train/pi05_comp382_total/checkpoints/007000/pretrained_model --video --gui --display_data true
-# with the Claude judge (v2): checks every grab and place (a fallen item goes back on the map) and looks over the last sweep before the mission ends; needs ANTHROPIC_API_KEY in this shell; --judge-usd = spend cap for the run (~10 calls, well under 0.01 USD with haiku); the push watch is off with a judge
+# with the Claude judge (v2) and the web dashboard (http://localhost:8765, this machine only): checks every grab and place (a fallen item goes back on the map) and looks over the last sweep before the mission ends; needs ANTHROPIC_API_KEY in this shell; --judge-usd = spend cap for the run (~10 calls, well under 0.01 USD with haiku); the push watch is off with a judge
 export ANTHROPIC_API_KEY=<your key>
-python scripts/run_servo.py --arm --policy /home/maxwell/fast/lerobot/outputs/train/pi05_comp382_total/checkpoints/007000/pretrained_model --video --gui --display_data true --judge haiku --judge-usd 1
+python scripts/run_servo.py --arm --policy /home/maxwell/fast/lerobot/outputs/train/pi05_comp382_total/checkpoints/007000/pretrained_model --video --gui --dashboard --judge haiku --judge-usd 1
+# camera delay of a --video run (front frame vs odometry; 2026-12-09: 30 ms)
+python scripts/measure_lag.py logs/servo/<stamp>
 # VLA only, base still (tune the RTC knobs; logs in logs/tune_vla/)
 python scripts/tune_vla.py --policy /home/maxwell/fast/lerobot/outputs/train/pi05_comp382_total/checkpoints/007000/pretrained_model --task markers
 # --policy must be an absolute path (or a Hub id): a relative path that does not exist is sent to the Hub
