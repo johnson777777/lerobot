@@ -22,7 +22,7 @@ from lekiwi_control.perception.detections import CategoryMap
 from lekiwi_control.servo.config import COMP_START_POSE, ServoConfig
 from lekiwi_control.servo.mission import ServoMission
 from lekiwi_control.servo.servo import Eyes, RunLog, ServoError, approach_item, pixel_servo, track
-from lekiwi_control.servo.vision import Det, WorldMap, confirm, floor_item, in_container, typed
+from lekiwi_control.servo.vision import Det, Sighting, WorldMap, confirm, floor_item, in_container, typed
 from lekiwi_control.skills import SkillSettings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -248,6 +248,40 @@ def test_typed_drops_the_robots_own_parts_and_nested_items() -> None:
     front = typed([{"label": "screw", "score": 0.4, "box": (0.40, 0.30, 0.42, 0.33)},        # gripper, above the floor
                    {"label": "white_bin", "score": 0.6, "box": (0.30, 0.55, 0.50, 0.92)}], "front", cfg)
     assert [d.label for d in front] == ["white_bin"]
+
+
+def test_typed_drops_a_screw_on_an_arena_stand_foot() -> None:
+    """Real run 2026-12-09 03:38: OWLv2 `screw` 0.33 on a stand's pole bolt, the mission drove to the arena corner."""
+    cfg = servo_cfg()
+    front = typed([{"label": "stand", "score": 0.2, "box": (0.02, 0.86, 0.12, 0.94)},
+                   {"label": "screw", "score": 0.3, "box": (0.06, 0.84, 0.08, 0.87)},       # on the foot
+                   {"label": "screw", "score": 0.33, "box": (0.07, 0.75, 0.08, 0.76)},      # the bolt on its pole
+                   {"label": "screw", "score": 0.2, "box": (0.50, 0.80, 0.52, 0.83)},      # a real screw
+                   {"label": "red_marker", "score": 0.6, "box": (0.10, 0.85, 0.30, 0.95)},   # only screws are dropped
+                   {"label": "green_box", "score": 0.6, "box": (0.00, 0.70, 0.40, 1.00)},    # the screws' box stays
+                   {"label": "stand", "score": 0.2, "box": (0.30, 0.70, 0.90, 1.00)}],       # a wall, not a foot
+                  "front", cfg)
+    assert [(d.label, d.box[0]) for d in front] == [("screw", 0.50), ("red_marker", 0.10), ("green_box", 0.0)]
+
+
+def test_place_creeps_until_the_wrist_sees_the_box(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wrist sees the box's colour from 6 cm closer: two creeps, then the place; never past place_wrist_creeps."""
+    from lekiwi_control.servo import mission as mission_mod
+
+    cfg = servo_cfg()
+    world = World([])
+    port, eyes = make(world, cfg)
+    m = ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock)
+    seen_from = 0.055
+    monkeypatch.setattr(mission_mod, "colour_boxes", lambda img, cam, c, have: [
+        Det("wrist", "blue_box", 0.5, (0.0, 0.4, 0.4, 1.0), "container", "tools")] if port.odom.x >= seen_from else [])
+    run(m._wrist_on_box("blue_box"))
+    assert seen_from <= port.odom.x <= seen_from + cfg.place_creep_m  # stopped at the first look that sees it
+    run(m._wrist_on_box("white_bin"))  # no colour to check: no motion
+    x = port.odom.x
+    seen_from = 1.0
+    run(m._wrist_on_box("green_box"))  # never seen: place_wrist_creeps steps, then the place goes on
+    assert (cfg.place_wrist_creeps - 1) * cfg.place_creep_m < port.odom.x - x <= cfg.place_wrist_creeps * cfg.place_creep_m
 
 
 def test_map_never_offers_an_item_next_to_a_known_box() -> None:
@@ -510,6 +544,72 @@ def test_claude_judge_builds_its_request_offline() -> None:
     live = cv2.imdecode(np.frombuffer(base64.standard_b64decode(imgs[-1]["source"]["data"]), np.uint8), 1)
     assert live[..., 2].mean() > 200 and live[..., 0].mean() < 50  # still red after RGB -> jpeg (BGR)
     assert "grab a screw" in seen["content"][-1]["text"]
+
+
+class AnswerJudge:
+    """Fake judge with fixed answers for after_place / field_left."""
+
+    def __init__(self, **answers: Any) -> None:
+        self.answers, self.calls, self.spent = answers, [], 0.0
+
+    def __getattr__(self, what: str) -> Any:
+        if what not in self.answers:
+            raise AttributeError(what)
+        return lambda *a: (self.calls.append(what), self.answers[what])[1]
+
+
+def test_place_check_puts_a_fallen_item_back_on_the_map_next_to_its_box() -> None:
+    from lekiwi_control.servo.judge import AfterPlace
+
+    cfg = servo_cfg()
+    world = World([])
+    port, eyes = make(world, cfg)
+    eyes.map.boxes["blue_box"] = Sighting("container", "blue_box", "tools", (0.45, 0.0))
+    u, v = Pinhole(cfg.cameras["front"]).pixel(0.50, 0.10, 0.0)  # fell 10 cm beside the box: inside its keep-out
+    m = ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock,
+                     judge=AnswerJudge(after_place=AfterPlace(result="outside", u=u, v=v, reason="t")))
+    assert not run(m._place_check("tools", "blue_box"))
+    (s,) = eyes.map.candidates()
+    assert s.pinned and s.category == "tools" and math.dist(s.xy, (0.50, 0.10)) < 0.02
+    m.judge = AnswerJudge(after_place=AfterPlace(result="in_box", u=-1, v=-1, reason="t"))
+    assert run(m._place_check("tools", "blue_box")) and len(eyes.map.items) == 1
+    m.judge = None  # no judge: no look, counted as placed
+    assert run(m._place_check("tools", "blue_box"))
+
+
+def test_field_check_drives_toward_what_the_judge_saw_then_gives_up() -> None:
+    from lekiwi_control.servo.judge import FieldLeft
+
+    cfg = servo_cfg()
+    world = World([])
+    port, eyes = make(world, cfg)
+    u, v = Pinhole(cfg.cameras["front"]).pixel(0.70, 0.0, 0.0)
+    m = ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock,
+                     judge=AnswerJudge(field_left=FieldLeft(view=1, u=u, v=v, object="screw", reason="t")))
+    m.sweep_views = [(Pose2(0.0, 0.0, 0.0), None), (Pose2(0.0, 0.0, math.pi / 2), None)]  # view 1 looks left
+    m.t0 = 0.0
+    assert run(m._field_check())
+    left = math.dist((port.odom.x, port.odom.y), (0.0, 0.70))
+    assert abs(left - cfg.field_check_stop_m) < 0.03 and port.odom.y > 0.35
+    assert run(m._field_check()) and not run(m._field_check())  # field_checks (2) used up
+    m.stats["field_checks"] = 0
+    m.judge = AnswerJudge(field_left=FieldLeft(view=-1, u=-1, v=-1, object="none", reason="t"))
+    assert not run(m._field_check())
+
+
+def test_claude_judge_builds_place_and_field_requests_offline() -> None:
+    from lekiwi_control.servo.judge import AfterPlace, ClaudeJudge, FieldLeft
+
+    judge = ClaudeJudge("haiku", 1.0, print)
+    seen: list[tuple[list[dict[str, Any]], Any]] = []
+    judge.pilot.ask = lambda content, schema: seen.append((content, schema)) or schema.model_construct()
+    img = np.zeros((480, 640, 3), np.uint8)
+    judge.after_place({"front": img, "wrist": img}, "tools", "blue_box")
+    judge.field_left([img] * 9)
+    (pc, ps), (fc, fs) = seen
+    assert ps is AfterPlace and "put a tool into the blue box" in pc[-1]["text"]
+    assert sum(b["type"] == "image" for b in pc) == 5  # catalog + 2 place-end references + front + wrist
+    assert fs is FieldLeft and sum(b["type"] == "image" for b in fc) == 10 and "View 8:" in fc[-3]["text"]
 
 
 def test_colour_fallback_finds_the_green_box() -> None:
