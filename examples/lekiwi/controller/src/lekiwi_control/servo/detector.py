@@ -19,15 +19,18 @@ class OwlServoDetector:
         from ..perception.owl_detector import OwlDetector  # noqa: PLC0415
 
         self.cfg, self.bgr = cfg, frames_bgr
+        self.wrist = {**cfg.prompts, **cfg.wrist_prompts}
         self.owl = OwlDetector(list(cfg.prompts), model=cfg.model, device=cfg.device,
-                               min_score=min(s for _, s in cfg.prompts.values()))
+                               min_score=min(s for _, s in self.wrist.values()))
 
     def detect_many(self, images: list[np.ndarray]) -> list[list[dict[str, Any]]]:
+        """images: [front, wrist] (every caller); the wrist also gets cfg.wrist_prompts."""
         out = []
-        for img in images:
+        for k, img in enumerate(images):
+            p = self.wrist if k == 1 else self.cfg.prompts
             rgb = np.ascontiguousarray(np.asarray(img)[..., ::-1]) if self.bgr else np.asarray(img)
-            out.append([{**d, "label": self.cfg.prompts[d["label"]][0]} for d in self.owl.detect(rgb)
-                        if d["score"] >= self.cfg.prompts[d["label"]][1]])
+            out.append([{**d, "label": p[d["label"]][0]} for d in self.owl.detect(rgb, list(p))
+                        if d["score"] >= p[d["label"]][1]])
         return out
 
 

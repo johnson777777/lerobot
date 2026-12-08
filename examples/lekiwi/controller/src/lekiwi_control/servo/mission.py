@@ -41,6 +41,7 @@ from .servo import (
     drive,
     move,
     pixel_servo,
+    spin_scan,
     track,
     turn_by,
 )
@@ -101,6 +102,7 @@ class ServoMission:
                                       "place_ok": 0, "place_outside": 0, "skipped": 0, "sweeps": 0, "errors": 0,
                                       "field_checks": 0}
         self.blocked: set[str] = set()  # categories whose box could not be found: their items are left
+        self.box_misses: dict[str, int] = {}  # per category: deliveries that found no box
         self.sweep_views: list[tuple[Any, Any]] = []  # (pose, front image) of every stop of the last sweep
 
     # ------------------------------------------------------------------ helpers
@@ -109,6 +111,8 @@ class ServoMission:
             if self.confirm:
                 await self.confirm(msg)
 
+        # the arm moves (a VLA may push items, the wrist camera moves): robot parts only from looks after it
+        self.eyes.past.clear()
         return SkillContext(execution_id=f"servo-{action}", action_id=action, implementation="policy", injected=None,
                             report_progress=lambda f, m: None, log=lambda m: self.log.event("skill_log", msg=m),
                             wait_for_operator=wait, robot=self.port)
@@ -208,10 +212,24 @@ class ServoMission:
         return out
 
     async def sweep(self) -> bool:
-        """Turn in steps (one full turn at most) until an unsorted item is on the map."""
+        """Turn (one full turn at most) until an unsorted item is on the map: without stopping (scan.continuous), then
+        one still look where it stopped; or in turn-stop-look steps."""
         self.stats["sweeps"] += 1
         await self._step("sweep")
-        n = int(math.ceil(360 / self.cfg.scan.step_deg))
+        c = self.cfg.scan
+        if c.continuous:
+            found, views = await spin_scan(self.eyes, lambda: any(s.n >= c.spin_hits for s in self._candidates()),
+                                           c.step_deg)
+            self.sweep_views = [(v.pose, v.images["front"]) for v in views]
+            for k, v in enumerate(views):
+                self.eyes.snap(v, f"sweep{k}", f"sweep on the move, view {k + 1}")
+            if found:
+                look = await self.eyes.look("sweep_stop")
+                self.eyes.snap(look, "sweep_stop", f"sweep stopped: {len(self._candidates())} unsorted item(s) on "
+                               f"the map, boxes {sorted(self.eyes.map.boxes)}")
+            self.log.event("sweep", found=found, views=len(views))
+            return found
+        n = int(math.ceil(360 / c.step_deg))
         self.sweep_views = []
         for k in range(n):
             look = await self.eyes.look(f"sweep{k}")
@@ -315,15 +333,18 @@ class ServoMission:
         still = [d for d in look.items("wrist", cfg, cat)
                  if abs(d.point(goal.point)[0] - goal.u) <= 2 * tu and abs(d.point(goal.point)[1] - goal.v) <= 2 * tv]
         ok = err is None and grip > cfg.goals[cat].holding_min and not still
-        verdict = await self._ask_judge(look, cat)
+        verdict = await self._ask_judge(look, cat, grip)
         if verdict is not None:
-            # the judge decides; the gripper only vetoes a 'held' when it closed fully on nothing
-            jok = verdict.holding != "none" and grip > self.settings.script.vla.gripper_empty_max
+            # the judge decides; the gripper only vetoes a half-open grab. Its reading says nothing more: closed on
+            # nothing it read 7.4, the same as on a marker, a tool or a screw (real run 2026-12-09 062835: the
+            # gripper overruled Claude's correct 'none' and the robot carried an empty gripper to the bin)
+            jok = verdict.holding != "none" and grip <= cfg.gripper_held_max
             if jok != ok:
-                self.log.event("judge_overrides", local_ok=ok, judge_ok=jok, gripper=round(grip, 1))
+                self.log.event("judge_overrides", local_ok=ok, judge_ok=jok, judge_said=verdict.holding,
+                               gripper=round(grip, 1))
             ok = jok
             if not ok and verdict.target != "none":
-                self.log.event("grab_pushed", category=cat, at=verdict.target)
+                self.log.event("grab_pushed", category=cat, at=verdict.target, gripper=round(grip, 1))
                 return "moved"
         self.eyes.snap(look, "grab_check", f"grab {cat}: gripper {grip:.1f} (holding > {cfg.goals[cat].holding_min}), "
                        f"item still at goal: {bool(still)} -> {'OK' if ok else 'MISSED'}", goal)
@@ -342,7 +363,7 @@ class ServoMission:
         self.stats["grab_ok"] += 1
         return "ok"
 
-    async def _ask_judge(self, look: Look, cat: str) -> Any:
+    async def _ask_judge(self, look: Look, cat: str, gripper: float) -> Any:
         """The judge's verdict on the grab_check frames, or None (no judge, error, timeout): the local check stands."""
         return await self._ask("after_grab", look.images, cat)
 
@@ -464,9 +485,13 @@ class ServoMission:
             self.log.event("dropped", gripper=round(grip, 1))  # lost on the way: nothing to place
             return
         if res["status"] not in ("at_goal", "max_iters"):
-            # no box to place into: put the item down here and leave this category alone from now on
-            self.blocked.add(cat)
-            self.log.event("box_not_found", box=label, blocked=sorted(self.blocked))
+            # no box to place into: put the item down here (it is grabbed again later). A box on the map was only
+            # hidden (real run 2026-12-09 062835: a marker held pointing forward covered the front camera); after
+            # box_misses_max such deliveries, or a box never seen, leave the category alone
+            self.box_misses[cat] = self.box_misses.get(cat, 0) + 1
+            if label not in self.eyes.map.boxes or self.box_misses[cat] >= cfg.box_misses_max:
+                self.blocked.add(cat)
+            self.log.event("box_not_found", box=label, misses=self.box_misses[cat], blocked=sorted(self.blocked))
             await self._release_if_holding()
             await drive(self.port, -cfg.backoff_m, self.port.cfg.back_speed_m_s)
             await self._pose()

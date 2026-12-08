@@ -48,6 +48,10 @@ class OwlConfig(BaseModel):
         # the arena's stand feet: OWLv2 calls the bolt on a stand's pole `screw` (0.33, real run 2026-12-09 03:38);
         # not an item, only used to drop screws on or above a foot (stand_margin, stand_above)
         "black tripod foot": ("stand", 0.10), "black plastic stand base": ("stand", 0.10)})
+    # wrist only: "screw" scored 0.08-0.13 on a screw lying plainly at the grab point (real run 2026-12-09 04:15) and
+    # found 0 of 5 demo grab-start screws; this finds all 5 (0.16-0.25). On the front it doubles the false screws.
+    wrist_prompts: dict[str, tuple[str, float]] = Field(default_factory=lambda: {
+        "silver screw lying on the floor": ("screw", 0.15)})
 
 
 class PixelGoal(BaseModel):
@@ -85,6 +89,18 @@ class ScanConfig(BaseModel):
     settle_s: float = Field(0.4, ge=0)           # base still before the frames are used
     frames: int = Field(2, ge=1)                 # detections must be in all of them
     empty_sweeps: int = Field(2, ge=1)           # full turns without an unsorted item -> field empty
+    # a detection that keeps its pixel box (iou >= own_iou) while the base moved own_moved_m / own_moved_deg is on
+    # the robot; compared with the last own_history looks of the same arm state (holding or not)
+    own_iou: float = Field(0.7, gt=0, le=1)
+    own_moved_m: float = Field(0.05, gt=0)
+    own_moved_deg: float = Field(8.0, gt=0)
+    own_history: int = Field(30, ge=1)
+    # continuous sweep: turn without stopping while detecting on every frame pair (OWL ~100 ms for both cameras on
+    # the RTX 5090: ~2 deg a frame at 20 deg/s, the 70 deg view holds an item for ~30 frames); stop once an item
+    # has spin_hits frames, then one still look. false: the old turn-stop-look steps of step_deg
+    continuous: bool = True
+    spin_wz_deg_s: float = Field(20.0, gt=0)
+    spin_hits: int = Field(3, ge=1)
 
 
 class ApproachConfig(BaseModel):
@@ -157,10 +173,17 @@ class ServoConfig(BaseModel):
     place_wrist_creeps: int = Field(4, ge=0)             # forward steps at most until it does (then place anyway)
     place_creep_m: float = Field(0.03, gt=0)
     merge_radius_m: float = Field(0.10, gt=0)            # map: sightings this close are one object
-    box_keepout_m: float = Field(0.25, ge=0)             # map: items this close to a known box are in it: never grabbed
+    map_max_m: float = Field(1.2, gt=0)                  # map: sightings farther from the start spot are outside the
+                                                         # arena (real targets <= 0.87 m, false ones 2.9-3.9 m)
+    box_keepout_m: float = Field(0.08, ge=0)             # map: items within this of a known box's edge (its middle +
+                                                         # radius) are in it: never grabbed
     push_m: float = Field(0.12, gt=0)                    # VLA grab: target this far past the grab point = pushed away
     push_watch_s: float = Field(0.05, ge=0)              # VLA grab: pause between front glances; 0 = no push watch
     judge_timeout_s: float = Field(15.0, gt=0)           # Claude judge (--judge): no answer by then = local check
+    gripper_held_max: float = Field(12.0, gt=0)          # judge: a 'held' with the gripper above this is half open,
+                                                         # not a grasp (held / closed on nothing 7.3-8.7, half open 30+)
+    box_misses_max: int = Field(2, ge=1)                 # deliveries without finding a known box before its category
+                                                         # is left alone
     field_checks: int = Field(2, ge=0)                   # judge: before ending on an empty field, ask this often
     field_check_stop_m: float = Field(0.30, gt=0)        # ... then drive to this far from what it saw (OWL sees it
     field_check_max_m: float = Field(0.60, gt=0)         # closer) but at most this far, and sweep again

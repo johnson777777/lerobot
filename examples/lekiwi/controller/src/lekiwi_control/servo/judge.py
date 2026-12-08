@@ -74,7 +74,14 @@ class ClaudeJudge:
         ap = self.ap
         frames = [{"type": "text", "text": "FRONT camera now:"}, _jpeg(images["front"]),
                   {"type": "text", "text": "WRIST camera now:"}, _jpeg(images["wrist"])]
-        q = (ap.HELD_Q + f" Then: the robot just tried to grab a {name}. If nothing is held, where does a {name} lie "
+        # no gripper reading: closed on nothing it reads the same as on an item (real run 2026-12-09 062835)
+        held_q = ap.HELD_Q.replace(" If you are not sure, answer 'none'.", "")
+        if name == "screw":  # real run 2026-12-09: two held screws read as 'none'
+            held_q += (" A screw can also be held END-ON, pointing at the WRIST camera: the WRIST image then shows "
+                       "only a small dark dot or short stub between the fingertips, and the FRONT image shows its "
+                       "round head between the fingertips. Or ALONG the fingers: its rod lies on the gripper's centre "
+                       "line, its head at the left end. Both count as held.")
+        q = (held_q + f" Then: the robot just tried to grab a {name}. If nothing is held, where does a {name} lie "
              f"on the floor now: 'wrist' if one is in the WRIST image, else 'front' if one is in the FRONT image, else "
              "'none'. Objects inside a bin do not count. target = 'none' when something is held.")
         return self.pilot.ask(ap.CATALOG() + ap.HELD_REFS() + frames + [{"type": "text", "text": q}], AfterGrab)

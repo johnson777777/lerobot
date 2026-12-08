@@ -15,13 +15,13 @@ import pytest
 from lekiwi_control.core.align_config import FRONT, WRIST_HOME, CameraModelConfig
 from lekiwi_control.core.config import CircleConfig, MockConfig, ScriptConfig, VlaRunConfig
 from lekiwi_control.core.errors import Conflict
-from lekiwi_control.geometry2d import Pose2, integrate, to_frame
+from lekiwi_control.geometry2d import Pose2, integrate, to_frame, wrap
 from lekiwi_control.navigation.align import Pinhole
 from lekiwi_control.navigation.motion import Perception
 from lekiwi_control.perception.detections import CategoryMap
 from lekiwi_control.servo.config import COMP_START_POSE, ServoConfig
 from lekiwi_control.servo.mission import ServoMission
-from lekiwi_control.servo.servo import Eyes, RunLog, ServoError, approach_item, pixel_servo, track
+from lekiwi_control.servo.servo import Eyes, RunLog, ServoError, approach_item, drive, pixel_servo, track
 from lekiwi_control.servo.vision import Det, Sighting, WorldMap, confirm, floor_item, in_container, typed
 from lekiwi_control.skills import SkillSettings
 
@@ -284,13 +284,81 @@ def test_place_creeps_until_the_wrist_sees_the_box(monkeypatch: pytest.MonkeyPat
     assert (cfg.place_wrist_creeps - 1) * cfg.place_creep_m < port.odom.x - x <= cfg.place_wrist_creeps * cfg.place_creep_m
 
 
+def test_sightings_beyond_the_arena_stay_off_the_map() -> None:
+    cfg = servo_cfg()
+    world = World([Obj("screw", (0.60, 0.0)), Obj("red_marker", (2.5, 0.3))])
+    port, eyes = make(world, cfg)
+    run(eyes.look("t"))
+    assert [s.label for s in eyes.map.items] == ["screw"]
+
+
+def test_eyes_drop_what_moves_with_the_robot_and_keep_what_lies_still() -> None:
+    """A screw held in the gripper (wrist, same pixel; real run 050207: three grab servos chased it) is dropped once
+    the base has moved; a screw on the floor and a box driven straight at (its box barely changes) stay."""
+    cfg = servo_cfg()
+    world = World([Obj("screw", (0.30, 0.0))], boxes={"green_box": (0.9, 0.0)})
+    port, eyes = make(world, cfg)
+    stuck = (0.33, 0.38, 0.38, 0.45)
+    see = eyes.detector.detect_many
+    eyes.detector.detect_many = lambda imgs: (lambda r: [r[0], [*r[1], {"label": "screw", "score": 0.9,
+                                                                       "box": stuck}]])(see(imgs))
+    first = run(eyes.look("a"))
+    assert len([d for d in first.dets if d.cam == "wrist"]) == 2  # floor screw + stuck: nothing to compare with yet
+    run(drive(port, 0.08, 0.1))
+    second = run(eyes.look("b"))
+    wrist = [d for d in second.dets if d.cam == "wrist"]
+    assert len(wrist) == 1 and wrist[0].box != stuck  # the floor screw, now in the wrist view
+    assert [d.label for d in second.dets if d.cam == "front"] == ["green_box"]
+    assert [d.box for d in eyes.own[False]] == [stuck] and eyes.own[True] == []
+    run(drive(port, -0.08, 0.1))
+    assert stuck not in [d.box for d in run(eyes.look("c")).dets]  # remembered, even back where it was first seen
+
+
+def test_a_single_glance_is_not_yet_a_target() -> None:
+    """A glance on the move is one frame: it needs as many as a still look (scan.frames) before it is a target."""
+    cfg = servo_cfg()
+    port, eyes = make(World([Obj("screw", (0.60, 0.0))]), cfg)
+    run(eyes.glance())
+    assert eyes.map.items and eyes.map.candidates() == []
+    run(eyes.glance())
+    assert [s.label for s in eyes.map.candidates()] == ["screw"]
+
+
+def test_owl_adds_the_wrist_prompts_on_the_wrist_image_only() -> None:
+    from lekiwi_control.servo.config import OwlConfig
+    from lekiwi_control.servo.detector import OwlServoDetector
+
+    class Owl:
+        def detect(self, rgb: Any, prompts: list[str]) -> list[dict[str, Any]]:
+            return [{"label": p, "score": 0.2, "box": (0.1, 0.1, 0.2, 0.2)} for p in prompts if "silver" in p]
+
+    det = OwlServoDetector.__new__(OwlServoDetector)
+    det.cfg, det.bgr, det.owl = OwlConfig(), False, Owl()
+    det.wrist = {**det.cfg.prompts, **det.cfg.wrist_prompts}
+    img = np.zeros((4, 4, 3), np.uint8)
+    front, wrist = det.detect_many([img, img])
+    assert front == [] and [d["label"] for d in wrist] == ["screw"]
+
+
 def test_map_never_offers_an_item_next_to_a_known_box() -> None:
-    m = WorldMap(servo_cfg())  # box_keepout_m 0.25
-    m.add(Det("wrist", "red_marker", 0.9, (0.2, 0.4, 0.3, 0.5), "item", "markers"), (0.60, 0.0))  # seen without box
-    m.add(Det("front", "screw", 0.9, (0.4, 0.8, 0.45, 0.85), "item", "screws"), (0.30, 0.30))
+    m = WorldMap(servo_cfg())  # box_keepout_m 0.08 beyond the box's radius
+    m.add(Det("wrist", "red_marker", 0.9, (0.2, 0.4, 0.3, 0.5), "item", "markers"), (0.60, 0.0), 2)  # seen without box
+    m.add(Det("front", "screw", 0.9, (0.4, 0.8, 0.45, 0.85), "item", "screws"), (0.30, 0.30), 2)
     assert len(m.candidates()) == 2
-    m.add(Det("front", "white_bin", 0.9, (0.3, 0.5, 0.6, 0.95), "container", "markers"), (0.50, 0.0))
+    m.add(Det("front", "blue_box", 0.9, (0.3, 0.5, 0.6, 0.95), "container", "tools"), (0.50, 0.0), 2, 0.15)
     assert [s.category for s in m.candidates()] == ["screws"]
+
+
+def test_a_box_is_mapped_by_its_middle_so_an_item_in_front_of_it_stays() -> None:
+    """Real run 2026-12-09: the white bin (12 cm wide) 0.4 m ahead hid a screw 16 cm in front of its near edge, the
+    keep-out circle being centred on that edge. Mapped by its middle and radius, the screw is a target."""
+    cfg = servo_cfg()
+    world = World([Obj("screw", (0.25, -0.05))], boxes={"white_bin": (0.48, 0.0)})  # 16 cm from the near edge
+    port, eyes = make(world, cfg)
+    run(eyes.look("t"))
+    b = eyes.map.boxes["white_bin"]
+    assert 0.50 < b.xy[0] < 0.55 and 0.10 < b.r < 0.15, (b.xy, b.r)  # fake bin: near edge 0.40, 24 cm wide
+    assert [s.label for s in eyes.map.candidates()] == ["screw"]
 
 
 def test_confirm_drops_flicker_and_keeps_cameras_apart() -> None:
@@ -368,8 +436,42 @@ def test_approach_drives_on_the_move_smoothly() -> None:
 
 
 # ----------------------------------------------------------------------------------------------------- mission
-def test_mission_sorts_everything_and_ends_when_the_field_is_empty() -> None:
+def test_sweep_turns_without_stopping_until_an_item_is_seen() -> None:
+    """Item behind the robot: one steady turn (no stops) to it, then a still look; an empty field: one full turn with
+    a view every step_deg for the judge."""
     cfg = servo_cfg()
+    world = World([Obj("screw", (-0.60, -0.10))], boxes={"green_box": (0.10, -0.95)})
+    port, eyes = make(world, cfg)
+    m = ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock)
+    m.t0 = 0.0
+    wz: list[float] = []
+    act = port.act
+
+    async def logged(vx: float, vy: float, w: float, arm: Any = None) -> Any:
+        wz.append(w)
+        return await act(vx, vy, w, arm)
+
+    port.act = logged  # type: ignore[method-assign]
+    assert run(m.sweep()) is True
+    turn = wz[:wz.index(max(wz)) + 1]
+    first_stop = next((k for k, w in enumerate(wz) if k > len(turn) and w == 0.0), len(wz))
+    assert all(w > 0 for w in wz[len(turn):first_stop - 1]), "stopped while turning"
+    assert 120 < math.degrees(wrap(port.odom.yaw)) % 360 < 240  # it faces the screw, half a turn round
+    assert [s.label for s in m._candidates()] == ["screw"]  # noqa: SLF001
+    world.items.clear()
+    port.odom, world.pose = Pose2(0.0, 0.0, 0.0), Pose2(0.0, 0.0, 0.0)
+    m.eyes.map.items.clear()
+    t0 = world.t
+    assert run(m.sweep()) is False
+    assert len(m.sweep_views) == math.ceil(360 / cfg.scan.step_deg)
+    assert abs(math.degrees(wrap(port.odom.yaw))) < 10  # one full turn, back where it started
+    assert world.t - t0 < 360 / cfg.scan.spin_wz_deg_s + 3  # one steady turn, no stops
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_mission_sorts_everything_and_ends_when_the_field_is_empty(continuous: bool) -> None:
+    cfg = servo_cfg()
+    cfg.scan.continuous = continuous
     world = World([Obj("screw", (0.75, 0.25)), Obj("red_marker", (-0.30, 0.70))],
                   boxes={"green_box": (0.10, -0.95), "white_bin": (-0.95, 0.0), "blue_box": (0.95, -0.2)})
     port, eyes = make(world, cfg)
@@ -510,6 +612,66 @@ def test_judge_catches_a_push_the_gripper_hides_and_the_mission_regrabs() -> Non
     assert out["grab_attempts"] == 2 and judge.calls == 2, (out, judge.calls)
 
 
+def test_the_judge_overrules_a_gripper_closed_on_nothing() -> None:
+    """Real run 2026-12-09 062835: the gripper closed on nothing read 7.4, like on a marker; Claude saw the marker
+    still on the floor. The mission must grab again, not carry an empty gripper to the bin."""
+    cfg = servo_cfg(max_failures=2, push_watch_s=0.0)
+    world = World([Obj("blue_marker", (0.70, 0.0))], boxes={"white_bin": (0.0, -0.95)})
+    port, eyes = make(world, cfg)
+
+    class ClosesOnNothing(FakeVla):
+        picks = 0
+
+        def make(self, kind: str, instruction: str, params: dict[str, Any]) -> Any:
+            run_ = super().make(kind, instruction, params)
+            self.picks += kind == "pick"
+            if kind != "pick" or self.picks > 1:
+                return run_
+            step = run_.step
+            run_.step = lambda t, arm: {**step(t, arm), GRIP: 7.4}  # type: ignore[method-assign]
+            for o in world.items:  # it never closes on the marker
+                o.state = "floor"
+            run_.done = True
+            return run_
+
+    vla = ClosesOnNothing(world)
+    judge = WorldJudge(world)
+    out = run(ServoMission(port, eyes, settings(vla), cfg, clock=port.clock, time_limit_s=3000, judge=judge).run())
+    assert vla.picks == 2, vla.calls
+    assert world.items[0].state == "sorted" and out["grab_ok"] == 1 and out["place_attempts"] == 1, out
+
+
+def test_a_known_box_hidden_by_the_held_item_does_not_block_its_category(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real run 2026-12-09 062835: a marker held pointing forward covered the front camera, the white bin was not
+    found and every marker was left from then on. A box on the map is retried; after box_misses_max, left."""
+    import lekiwi_control.servo.mission as mission_mod
+
+    cfg = servo_cfg()
+    world = World([])
+    port, eyes = make(world, cfg)
+    m = ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock)
+    m.t0 = 0.0
+
+    async def hidden(*a: Any, **k: Any) -> dict[str, Any]:
+        return {"status": "not_found", "phase": "far"}
+
+    monkeypatch.setattr(mission_mod, "approach_box", hidden)
+    eyes.map.boxes["white_bin"] = Sighting("container", "white_bin", "markers", (0.0, -0.95))
+    target = Sighting("item", "blue_marker", "markers", (0.3, 0.0))
+    world.items[:] = [Obj("blue_marker", (0.0, 0.0), "held")]
+    run(m.deliver(target, "markers"))
+    assert m.blocked == set() and m.box_misses["markers"] == 1
+    world.items[:] = [Obj("blue_marker", (0.0, 0.0), "held")]
+    run(m.deliver(target, "markers"))
+    assert m.blocked == {"markers"}
+    del eyes.map.boxes["white_bin"]
+    m.blocked.clear()
+    m.box_misses.clear()
+    world.items[:] = [Obj("blue_marker", (0.0, 0.0), "held")]
+    run(m.deliver(target, "markers"))
+    assert m.blocked == {"markers"}  # never seen: no box to come back to
+
+
 def test_a_failing_judge_falls_back_to_the_local_check() -> None:
     cfg = servo_cfg()
     world = World([Obj("screw", (0.75, 0.25))], boxes={"green_box": (0.10, -0.95)})
@@ -612,6 +774,32 @@ def test_claude_judge_builds_place_and_field_requests_offline() -> None:
     assert fs is FieldLeft and sum(b["type"] == "image" for b in fc) == 10 and "View 8:" in fc[-3]["text"]
 
 
+def test_dashboard_serves_state_cameras_and_the_last_look() -> None:
+    import json
+    import urllib.request
+
+    from lekiwi_control.servo.dashboard import Dashboard
+
+    cfg = servo_cfg()
+    world = World([Obj("screw", (0.60, 0.0))], boxes={"green_box": (-0.5, -0.6)})
+    port, eyes = make(world, cfg)
+    m = ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock)
+    dash = Dashboard(m)
+    url = f"http://127.0.0.1:{dash.start(0)}"
+    get = lambda path: urllib.request.urlopen(url + path, timeout=5)  # noqa: E731
+    try:
+        assert b"LeKiwi servo" in get("/").read()
+        assert get("/live/front.jpg").read()[:2] == b"\xff\xd8"  # a jpeg
+        m.log.event("phase", what="sweep")
+        run(eyes.look("t"))
+        s = json.loads(get("/state.json").read())
+        assert s["phase"] == "sweep" and [i["label"] for i in s["map"]["items"]] == ["screw"]
+        assert s["judge_usd"] is None and s["elapsed_s"] is None and s["events"][0]["kind"] == "phase"
+        assert get("/look.jpg").read()[:2] == b"\xff\xd8"
+    finally:
+        dash.close()
+
+
 def test_colour_fallback_finds_the_green_box() -> None:
     pytest.importorskip("cv2")
     from lekiwi_control.servo.vision import colour_boxes
@@ -620,6 +808,7 @@ def test_colour_fallback_finds_the_green_box() -> None:
     img = np.full((480, 640, 3), 60, np.uint8)
     img[355:480, 60:560] = (196, 214, 118)  # RGB of the real green box at place distance (HSV ~ 30, 115, 214)
     img[100:110, 300:310] = (40, 80, 200)   # a small blue thing: below colour_min_area
+    img[0:200, 0:640] = (196, 214, 118)     # a larger green-beige wall, above the floor line: not a box
     out = colour_boxes(img, "front", cfg, set())
     assert [d.label for d in out] == ["green_box"]
     assert abs(out[0].box[1] - 355 / 480) < 0.01 and out[0].box[3] == 1.0
@@ -651,7 +840,7 @@ def test_mission_items_seen_together_and_close_neighbours() -> None:
 
 def test_mission_survives_the_keep_in_fence() -> None:
     cfg = servo_cfg()
-    world = World([Obj("screw", (1.30, 0.0))], boxes={"green_box": (-0.5, -0.6)})
+    world = World([Obj("screw", (1.10, 0.0))], boxes={"green_box": (-0.5, -0.6)})  # inside map_max_m, past the fence
     port, eyes = make(world, cfg, fence_m=0.7)
     out = run(ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock, time_limit_s=3000).run())
     assert out["end"] == "field_empty" and out["skipped"] == 1, out
@@ -699,3 +888,19 @@ def test_run_servo_startup_check_and_overrides(tmp_path: Path, capsys: pytest.Ca
     out = capsys.readouterr().out
     assert "screw" in out and "on the floor" in out and "blue_box" in out
     assert (tmp_path / "startup_front.jpg").exists() and list(tmp_path.glob("*_startup.jpg"))
+
+
+def test_lag_from_image_motion_and_odometry() -> None:
+    """A texture shifted by f*tan(dyaw) reads back that yaw; a camera 0.15 s behind its odometry is found."""
+    pytest.importorskip("cv2")
+    from lekiwi_control.servo.lag import estimate_lag, image_dyaw
+
+    rng = np.random.default_rng(0)
+    tex = rng.integers(0, 255, (200, 800)).astype(np.uint8)
+    f = 460.0
+    assert image_dyaw(tex[:, 100:740], tex[:, 80:720], f) == pytest.approx(math.atan2(20, f), abs=0.003)
+    t = np.arange(0.0, 30.0, 0.1)
+    yaw = np.cumsum(np.where((t % 6) < 3, 0.35, 0.0) * 0.1)  # turn 20 deg/s for 3 s, stand 3 s, ...
+    seen = np.diff(np.interp(t - 0.15, t, yaw)) + rng.normal(0, 0.002, len(t) - 1)
+    lag, r, gain = estimate_lag(t, seen, t, np.angle(np.exp(1j * yaw)), np.arange(-0.2, 0.8, 0.01))
+    assert lag == pytest.approx(0.15, abs=0.02) and r > 0.9 and gain == pytest.approx(1.0, abs=0.1)
