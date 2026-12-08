@@ -257,6 +257,10 @@ async def test_real_whole_arm_gate_step_limit_and_hold() -> None:
         assert f.sent_actions[-1]["arm_elbow_flex.pos"] == pytest.approx(elbow + 10.0)  # commanded goal held
         with pytest.raises(InvalidInput):
             await b.send_action({"arm_elbow_flex.pos": float("inf")}, "ex")
+        b.cfg.motion.arm_max_step_deg = None                               # no limit: the target as sent
+        await b.send_action({"arm_elbow_flex.pos": elbow + 50.0}, "ex")
+        assert f.sent_actions[-1]["arm_elbow_flex.pos"] == pytest.approx(elbow + 50.0)
+        b.cfg.motion.arm_max_step_deg = 10.0
         b.arm()                                                            # re-arming forgets the goals
         await b.send_action({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}, "ex")
         assert f.sent_actions[-1]["arm_elbow_flex.pos"] == pytest.approx(elbow)
@@ -300,3 +304,26 @@ def test_real_arm_api_and_classical_gate(tmp_path: Path) -> None:
         assert c.post("/api/execution/stop").status_code == 200   # Stop disarms
         wait_until(lambda: c.get("/api/status").json()["armed"] is False)
         assert all(a["x.vel"] == 0.0 for a in f.sent_actions)     # only zero commands were sent here
+
+
+async def test_real_safety_off_sends_commands_as_given() -> None:
+    """real.safety false (operator's choice): no clamping, and a stale observation neither disarms nor refuses."""
+    f = FakeFactory()
+    cfg = RealConfig(remote_ip="192.0.2.10", polling_hz=100, stale_after_s=0.3, safety=False,
+                     motion=RealMotionConfig(enabled=True, max_vx_m_s=0.05, max_obs_age_s=0.3, arm_enabled=True,
+                                             gripper_range=(2.0, 60.0), arm_max_step_deg=10.0))
+    b = RealLeKiwiBackend(cfg, f)
+    await b.connect()
+    try:
+        await wait_fresh(b)
+        b.arm()
+        elbow = float((await b.get_observation())["arm_elbow_flex.pos"])
+        f.clients[-1].producing = False                                    # the link stops delivering
+        await asyncio.sleep(0.5)
+        await b.send_action({"x.vel": 0.4, "y.vel": 0.0, "theta.vel": 0.0, "arm_elbow_flex.pos": elbow + 50.0,
+                             "arm_gripper.pos": 95.0}, "ex")
+        sent = f.sent_actions[-1]
+        assert b.armed and sent["x.vel"] == 0.4                            # not clamped to 0.05, not disarmed
+        assert sent["arm_elbow_flex.pos"] == pytest.approx(elbow + 50.0) and sent["arm_gripper.pos"] == 95.0
+    finally:
+        await b.disconnect()

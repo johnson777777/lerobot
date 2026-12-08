@@ -26,7 +26,7 @@ import numpy as np
 
 from ..geometry2d import Pose2, to_frame, wrap
 from ..navigation.align import Pinhole
-from ..navigation.motion import drive_straight, turn_to
+from ..navigation.motion import ACCEL_M_S2, ACCEL_WZ_DEG_S2, NavError, drive_straight, turn_to
 from .config import PixelGoal, ServoConfig
 from .vision import (
     Det,
@@ -77,6 +77,23 @@ class RunLog:
         cv2.imwrite(str(path), img_bgr)
         return str(path)
 
+    rerun = False  # run_servo.py --display_data=true
+
+    def show(self, dets: list[Det], pickable: list[Det]) -> None:
+        """Rerun: YOLO boxes over the live `front` / `wrist` images; items it would grab coloured, the rest grey."""
+        if not self.rerun:
+            return
+        import rerun as rr  # noqa: PLC0415
+
+        w, h = FRAME_SHAPE[1], FRAME_SHAPE[0]
+        for cam in ("front", "wrist"):
+            ds = [d for d in dets if d.cam == cam]
+            rr.log(f"{cam}/yolo", rr.Boxes2D(
+                array=np.array([[d.box[0] * w, d.box[1] * h, d.box[2] * w, d.box[3] * h] for d in ds]).reshape(-1, 4),
+                array_format=rr.Box2DFormat.XYXY, labels=[f"{d.label} {d.score:.2f}" for d in ds],
+                colors=[(0, 120, 255) if d.kind == "container" else (0, 220, 0) if d in pickable else (150, 150, 150)
+                        for d in ds]))
+
 
 @dataclass
 class Look:
@@ -103,7 +120,31 @@ class Eyes:
         self.cams = {k: Pinhole(v) for k, v in cfg.cameras.items()}
         self.map = WorldMap(cfg)
 
+    async def _detect(self) -> tuple[Pose2, dict[str, np.ndarray], list[Det]]:
+        """The newest frame pair, its odometry pose (taken together, before detecting) and its detections."""
+        obs, pose = self.port.state.last_obs, self.port.latest().odom
+        images = {}
+        for cam in ("front", "wrist"):
+            img = obs.get(cam)
+            if img is None:
+                raise ServoError(f"no {cam} image in the observation")
+            img = np.asarray(img)
+            if img.shape != FRAME_SHAPE:
+                raise ServoError(f"{cam} frame {img.shape}, expected {FRAME_SHAPE}: start the host as in Note.md "
+                                 "(640x480, rotation 0); the goals and camera models are for those frames")
+            images[cam] = img
+        raw = await asyncio.to_thread(self.detector.detect_many, [images["front"], images["wrist"]])
+        front = typed(raw[0], "front", self.cfg)
+        front += colour_boxes(images["front"], "front", self.cfg, {d.label for d in front if d.kind == "container"})
+        return pose, images, front + typed(raw[1], "wrist", self.cfg)
+
+    def _seen(self, look: Look, holding: bool) -> Look:
+        self.log.show(look.dets, look.items("front", self.cfg) + look.items("wrist", self.cfg))
+        self._remember(look, holding)
+        return look
+
     async def look(self, tag: str, holding: bool = False) -> Look:
+        """Base still (settle), detections confirmed over scan.frames frame pairs."""
         c = self.cfg.scan
         await self.port.hold(c.settle_s)
         frames: list[list[Det]] = []
@@ -111,24 +152,14 @@ class Eyes:
         for k in range(c.frames):
             if k:
                 await self.port.act(0.0, 0.0, 0.0)
-            obs = self.port.state.last_obs
-            images = {}
-            for cam in ("front", "wrist"):
-                img = obs.get(cam)
-                if img is None:
-                    raise ServoError(f"no {cam} image in the observation")
-                img = np.asarray(img)
-                if img.shape != FRAME_SHAPE:
-                    raise ServoError(f"{cam} frame {img.shape}, expected {FRAME_SHAPE}: start the host as in Note.md "
-                                     "(640x480, rotation 0); the goals and camera models are for those frames")
-                images[cam] = img
-            raw = await asyncio.to_thread(self.detector.detect_many, [images["front"], images["wrist"]])
-            front = typed(raw[0], "front", self.cfg)
-            front += colour_boxes(images["front"], "front", self.cfg, {d.label for d in front if d.kind == "container"})
-            frames.append(front + typed(raw[1], "wrist", self.cfg))
-        look = Look(self.port.latest().odom, confirm(frames), images)
-        self._remember(look, holding)
-        return look
+            _, images, dets = await self._detect()
+            frames.append(dets)
+        return self._seen(Look(self.port.latest().odom, confirm(frames), images), holding)
+
+    async def glance(self, holding: bool = False) -> Look:
+        """One frame pair while the base may be moving (no settle, no confirmation): for tracking on the move."""
+        pose, images, dets = await self._detect()
+        return self._seen(Look(pose, dets, images), holding)
 
     def _remember(self, look: Look, holding: bool) -> None:
         for d in look.dets:
@@ -259,6 +290,55 @@ def track(category: str | None, cam: str, goal: PixelGoal, cfg: ServoConfig,
     return pick
 
 
+async def track_drive(eyes: Eyes, xy: tuple[float, float], update: Callable[[Look], Any], stop_m: float,
+                      holding: bool = False) -> str:
+    """Drive at the floor point `xy` (odometry) without stopping to look: turn and drive blended, accelerations
+    limited, while the detector runs on every new frame pair. `update(look)` returns a refreshed xy, None (not seen
+    this time) or "done". Returns "done", "near" (within stop_m) or "lost" (no sighting for approach.lost_s)."""
+    port, a, c = eyes.port, eyes.cfg.approach, eyes.port.cfg
+    t0 = t_seen = port.latest().t
+    v = wz = 0.0
+    blocked = 0
+    task: asyncio.Future | None = None
+    status = "lost"
+    try:
+        while True:
+            if task is None:
+                task = asyncio.ensure_future(eyes.glance(holding))
+            elif task.done():
+                r = update(task.result())
+                task = None
+                if r == "done":
+                    status = "done"
+                    break
+                if r is not None:
+                    xy, t_seen = r, port.latest().t
+            p = port.latest()
+            rel = to_frame(p.odom, xy)
+            rng, aim = math.hypot(*rel), math.atan2(rel[1], rel[0])
+            if rng <= stop_m:
+                status = "near"
+                break
+            if p.t - t_seen > a.lost_s or p.t - t0 > a.track_timeout_s:
+                break
+            v_goal = 0.0 if abs(math.degrees(aim)) > a.drive_turn_deg else \
+                min(c.max_speed_m_s, math.sqrt(2 * ACCEL_M_S2 * (rng - stop_m)))
+            v = min(v_goal, v + ACCEL_M_S2 * port.dt) if v_goal > v else max(v_goal, v - 2 * ACCEL_M_S2 * port.dt)
+            wz_goal = max(-c.scan_wz_deg_s, min(c.scan_wz_deg_s, math.degrees(c.k_yaw * aim)))
+            wz += max(-ACCEL_WZ_DEG_S2 * port.dt, min(ACCEL_WZ_DEG_S2 * port.dt, wz_goal - wz))
+            p = await port.act(v, 0.0, wz)
+            blocked = blocked + 1 if "keep_in_stop" in p.guard_reasons else 0
+            if blocked > 5:
+                raise NavError("keep-in boundary reached while tracking")
+    finally:
+        if task is not None:
+            task.cancel()
+        while v > 1e-3 or abs(wz) > 0.5:  # brake instead of stopping dead
+            v, wz = max(0.0, v - 2 * ACCEL_M_S2 * port.dt), wz * 0.5
+            await port.act(v, 0.0, wz)
+    return status
+
+
 async def approach_item(eyes: Eyes, target: Any, grab_goal_base: tuple[float, float]) -> dict[str, Any]:
     """Drive toward an item sighting (odometry map) until the wrist camera sees an item on the floor.
     grab_goal_base: where the grab goal pixel lies on the floor (base frame), to aim the item at the goal's side.
@@ -269,6 +349,25 @@ async def approach_item(eyes: Eyes, target: Any, grab_goal_base: tuple[float, fl
     p0 = port.latest().odom
     rel0 = to_frame(p0, target.xy)
     await turn_by(port, math.atan2(rel0[1], rel0[0]), a.turn_tol_deg)  # face it first: it may be out of view now
+
+    def follow(look: Look) -> Any:
+        if look.items("wrist", cfg):
+            return "done"
+        xs = [to_world(look.pose, p) for d in look.items("front", cfg, target.category)
+              if (p := floor_pos(d, eyes.cams)) is not None]
+        xs = [xy for xy in xs if math.dist(xy, target.xy) <= a.gate_m]
+        if xs:
+            target.xy = min(xs, key=lambda xy: math.dist(xy, target.xy))
+            return target.xy
+        return None
+
+    # on to where the grab goal lies on the floor: the wrist sees the item on the way ("done"), the front loses it
+    # below ~0.35 m and odometry carries the rest
+    moved = await track_drive(eyes, target.xy, follow, max(a.creep_min_m, grab_goal_base[0]))
+    eyes.log.event("track", what=target.category, status=moved)
+    if moved == "lost":
+        return {"status": "lost", "steps": 0, "phase": "track"}
+    # "done" (the wrist sees an item) or "near": the still looks below confirm it, creep if needed
     for k in range(a.max_steps):
         look = await eyes.look(f"approach{k}")
         wrist = look.items("wrist", cfg)
@@ -293,7 +392,7 @@ async def approach_item(eyes: Eyes, target: Any, grab_goal_base: tuple[float, fl
             return {"status": "lost", "steps": k, "range_m": round(rng, 3)}
         aim = math.atan2(rel[1], rel[0]) - math.asin(max(-0.9, min(0.9, grab_goal_base[1] / max(rng, 1e-3))))
         if best is None or rng <= a.handoff_m:  # close but the wrist does not see it yet: creep
-            if creeps >= a.creep_steps:
+            if creeps >= a.creep_steps or rng < a.creep_min_m:
                 eyes.snap(look, f"approach{k}_lost", "approach: wrist never saw the item")
                 return {"status": "lost", "steps": k, "range_m": round(rng, 3)}
             creeps += 1
@@ -326,29 +425,27 @@ async def find_box(eyes: Eyes, label: str, holding: bool) -> Look | None:
 async def approach_box(eyes: Eyes, label: str, goal: PixelGoal) -> dict[str, Any]:
     """Front camera: drive at the box while its bottom edge is visible (floor estimate), then pixel servo on the
     place goal. Status at_goal | not_found | max_iters."""
-    cfg, port = eyes.cfg, eyes.port
+    cfg = eyes.cfg
     a = cfg.approach
     look = await find_box(eyes, label, holding=True)
     if look is None:
         return {"status": "not_found", "phase": "find"}
-    for k in range(a.max_steps):
-        boxes = look.boxes("front", label)
+
+    def near_edge(lk: Look) -> Any:  # floor point of the box's near edge; "done" once that edge is cut off (close)
+        boxes = lk.boxes("front", label)
         if not boxes:
-            eyes.snap(look, f"box{k}_lost", f"{label} lost")
-            return {"status": "not_found", "phase": "far"}
+            return None
         b = max(boxes, key=lambda d: (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]))
-        if b.box[3] >= a.box_far_v:
-            break  # bottom edge cut off: close; pixel servo from here
-        p = floor_pos(b, eyes.cams)
-        if p is None:
-            break
-        rng = math.hypot(*p)
-        dist = min(a.max_step_m, max(a.creep_m, rng - 0.30))
-        aim = math.atan2(p[1], p[0])
-        eyes.snap(look, f"box{k}", f"{label}: near edge {rng:.2f} m, turn {math.degrees(aim):+.0f}, drive {dist:.2f}",
-                  goal, b)
-        await move(port, dist, aim, cfg)
-        look = await eyes.look(f"box{k + 1}", holding=True)
+        p = floor_pos(b, eyes.cams) if b.box[3] < a.box_far_v else None
+        return "done" if p is None else to_world(lk.pose, p)
+
+    start = near_edge(look)
+    if start != "done":
+        eyes.snap(look, "box_track", f"{label}: drive at its near edge on the move", goal)
+        moved = await track_drive(eyes, start, near_edge, 0.30, holding=True)
+        eyes.log.event("track", what=label, status=moved)
+        if moved == "lost":
+            return {"status": "not_found", "phase": "far"}
     res = await pixel_servo(eyes, goal, track(None, "front", goal, cfg, boxes_label=label), f"place_{label}",
                             holding=True)
     return res

@@ -32,6 +32,10 @@ class Det:
 
 
 def typed(raw: list[dict[str, Any]], cam: str, cfg: ServoConfig) -> list[Det]:
+    """Detector output -> Det, without the robot's own parts: the gripper (wrist: right of wrist_mask_u_min; front:
+    above the floor line, where nothing standing on the floor has its bottom edge), whose bolts OWLv2 calls
+    `screw`; and without an item box lying inside a larger item of another class (real run 2026-12-09: the red
+    marker's cap as `screw`)."""
     out = []
     for d in raw:
         lbl = d["label"]
@@ -41,8 +45,20 @@ def typed(raw: list[dict[str, Any]], cam: str, cfg: ServoConfig) -> list[Det]:
             kind, cat = "container", cfg.containers[lbl]
         else:
             continue
-        out.append(Det(cam, lbl, float(d.get("score", 1.0)), tuple(float(x) for x in d["box"]), kind, cat))
-    return out
+        box = tuple(float(x) for x in d["box"])
+        if (cam == "wrist" and kind == "item" and (box[0] + box[2]) / 2 >= cfg.wrist_mask_u_min) or \
+                (cam == "front" and box[3] < cfg.front_floor_v_min):
+            continue
+        out.append(Det(cam, lbl, float(d.get("score", 1.0)), box, kind, cat))
+    return [d for d in out if not any(o.kind == "item" == d.kind and o.label != d.label and area(o.box) > 2 * area(d.box)
+                                      and _inside(d.box, o.box) for o in out)]
+
+
+def _inside(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    """At least 80 % of box a lies in box b."""
+    w = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    h = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    return w * h >= 0.8 * max(area(a), 1e-9)
 
 
 def colour_boxes(img: np.ndarray, cam: str, cfg: ServoConfig, have: set[str]) -> list[Det]:
@@ -199,7 +215,9 @@ class WorldMap:
         return s
 
     def candidates(self) -> list[Sighting]:
-        return [s for s in self.items if not s.done]
+        # per-frame `in_container` needs the box in the same camera; this also covers items seen without their box
+        return [s for s in self.items if not s.done and all(
+            math.dist(s.xy, b.xy) > self.cfg.box_keepout_m for b in self.boxes.values())]
 
     def nearest(self, pose: Pose2) -> Sighting | None:
         c = self.candidates()

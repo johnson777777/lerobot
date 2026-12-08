@@ -435,9 +435,9 @@ async def main(a: argparse.Namespace) -> int:
         if a.detector == "oracle":
             detector: Any = OracleDetector(backend)
         else:
-            from lekiwi_control.servo.yolo import YoloDetector  # noqa: PLC0415
+            from lekiwi_control.servo.detector import make_detector  # noqa: PLC0415
 
-            detector = YoloDetector(cfg.yolo)
+            detector = make_detector(cfg)
         eyes = Eyes(port, detector, cfg, log)
         mission = ServoMission(port, eyes, settings, cfg, clock=lambda: backend.sim_t, time_limit_s=a.time_limit)
         if a.snap_only:

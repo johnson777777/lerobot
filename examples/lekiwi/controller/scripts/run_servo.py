@@ -8,6 +8,9 @@ centre. Every look is saved annotated (detections, target, goal) in logs/servo/<
   python scripts/run_servo.py --check
   # 2. the mission, step by step (Enter before every phase), both cameras recorded
   python scripts/run_servo.py --arm --step --policy <smolvla checkpoint> --video
+  python scripts/run_servo.py --arm --policy <checkpoint> --gui   # + live tuning panel
+  python scripts/run_servo.py --arm --policy <checkpoint> --judge haiku   # Claude checks every grab
+  # add --display_data=true: live cameras in Rerun with YOLO boxes (green: would grab, grey: ignored, blue: boxes)
   # detections on the recording afterwards:
   python scripts/overlay_servo.py logs/servo/<stamp>/video
 
@@ -33,7 +36,7 @@ from lekiwi_control.core.config import load_config  # noqa: E402
 from lekiwi_control.core.runtime import Runtime  # noqa: E402
 from lekiwi_control.servo.config import ServoConfig, load_servo_config  # noqa: E402
 from lekiwi_control.servo.mission import ServoMission  # noqa: E402
-from lekiwi_control.servo.servo import Eyes, RunLog  # noqa: E402
+from lekiwi_control.servo.servo import Eyes, Look, RunLog  # noqa: E402
 from lekiwi_control.servo.vision import annotate, floor_item, floor_pos, in_container, typed  # noqa: E402
 from lekiwi_control.skills import SkillSettings  # noqa: E402
 
@@ -52,6 +55,14 @@ def parse() -> argparse.Namespace:
     ap.add_argument("--time-limit", type=float)
     ap.add_argument("--video", action="store_true", help="record front and wrist mp4s into the run directory")
     ap.add_argument("--allow-placeholder-goals", action="store_true")
+    ap.add_argument("--judge", choices=["local", "haiku", "sonnet"], default="local",
+                    help="who checks the grab: local (gripper + OWL) or Claude (needs ANTHROPIC_API_KEY); with Claude "
+                         "the OWL push watch during the VLA is off (frees the GPU; turn it back on in --gui)")
+    ap.add_argument("--judge-usd", type=float, default=5.0, help="Claude spend cap for this run (USD, estimate)")
+    ap.add_argument("--gui", action="store_true",
+                    help="live tuning panel: VLA inference (refill, RTC horizon, denoise steps), control rate, push watch")
+    ap.add_argument("--display_data", type=lambda v: v.lower() in ("1", "true", "yes"), default=False,
+                    help="true: live front / wrist in Rerun with the detector's boxes")
     return ap.parse_args()
 
 
@@ -68,8 +79,22 @@ def overrides(cfg: ServoConfig, a: argparse.Namespace) -> dict[str, Any]:
             # lekiwi-comp: grabs 7.0 s median, 12.6 s max; places 5.6 / 9.0 s
             "vla": {"attempt_timeout_s": 15.0, "gripper_empty_max": min(g.holding_min for g in cfg.goals.values())},
         },
-        "circle": {"keep_in_radius_m": cfg.keep_in_radius_m},
+        # the VLA sends one queued action per tick, as lerobot-rollout at --fps 30
+        "circle": {"keep_in_radius_m": cfg.keep_in_radius_m, "control_hz": 30},
     }
+
+
+async def stream(backend: Any, frames_bgr: bool) -> None:
+    """Rerun: the newest front / wrist frames at 10 fps (RunLog.show draws the boxes over them)."""
+    import rerun as rr  # noqa: PLC0415
+
+    while True:
+        for cam in ("front", "wrist"):
+            fr = backend.latest_frame(cam)
+            if fr is not None:
+                img = np.asarray(fr[0])
+                rr.log(cam, rr.Image(img[..., ::-1] if frames_bgr else img).compress())
+        await asyncio.sleep(0.1)
 
 
 class Recorder:
@@ -133,7 +158,9 @@ def startup_check(backend: Any, detector: Any, cfg: ServoConfig, log: RunLog) ->
         where = f"floor ~ fwd {p[0]:.2f} left {p[1]:+.2f} m" if p else "no floor point"
         print(f"  {d.cam:5s} {d.label:18s} {d.score:.2f} box {tuple(round(x, 2) for x in d.box)}  {where}  {note}")
     if not dets:
-        print(f"  YOLO sees nothing (conf >= {cfg.yolo.conf:.2f})")
+        print(f"  {cfg.detector} sees nothing")
+    seen = Look(None, dets, imgs)
+    log.show(dets, seen.items("front", cfg) + seen.items("wrist", cfg))
     log.snap("startup", annotate(imgs, dets, "startup check: colours must look right (blue box blue, red marker red)",
                                  cfg))
     arm = {k: float(obs[k]) for k in cfg.pose if k in obs}
@@ -142,30 +169,99 @@ def startup_check(backend: Any, detector: Any, cfg: ServoConfig, log: RunLog) ->
     print(f"saved: {log.dir}/startup_front.jpg, startup_wrist.jpg and the annotated pair")
 
 
+def open_tuner(smol: Any, provider: Any, port: Any) -> None:
+    """Live panel with lerobot's own inference settings only (lerobot-rollout --inference.type=rtc): the RTC ones
+    apply from the next VLA run (a new engine per run), the denoising steps from the next chunk."""
+    from lekiwi_control.servo.tuner import Param, start_tuner  # noqa: PLC0415
+
+    pc = provider._loaded[0].config  # noqa: SLF001
+    steps = "num_inference_steps" if hasattr(pc, "num_inference_steps") else "num_steps"  # pi0.5 | SmolVLA
+
+    def status() -> str:
+        run = provider.current
+        if run is None:
+            return "VLA not run yet"
+        lat = run.latencies
+        return (f"inference {np.median(lat) * 1000 if lat else 0:.0f} ms (median, {len(lat)} chunks)   "
+                f"starved ticks this run: {run.starved}")
+
+    def fps(v: float) -> None:
+        smol.fps, port.dt = float(v), 1.0 / v  # one queued action per control tick
+
+    start_tuner([
+        Param("rtc.execution_horizon", 1, 50, 1, lambda: smol.rtc_horizon,
+              lambda v: setattr(smol, "rtc_horizon", int(v)), "--inference.rtc.execution_horizon (next run)"),
+        Param("rtc.max_guidance_weight", 1, 50, 1, lambda: smol.max_guidance_weight,
+              lambda v: setattr(smol, "max_guidance_weight", float(v)), "--inference.rtc.max_guidance_weight (next run)"),
+        Param("queue_threshold", 0, 50, 1, lambda: smol.queue_threshold,
+              lambda v: setattr(smol, "queue_threshold", int(v)), "--inference.queue_threshold (next run)"),
+        Param("fps", 5, 30, 1, lambda: smol.fps, fps, "--fps: actions per second, one per control tick"),
+        Param(steps, 1, 20, 1, lambda: getattr(pc, steps), lambda v: setattr(pc, steps, int(v)),
+              "the policy's denoising steps (next chunk)"),
+    ], status)
+
+
+async def connect(rt: Runtime) -> Any:
+    """Connect to the real LeKiwi (read-only); the observed backend, or None."""
+    reason = rt.environment_reason("real")
+    if reason:
+        print(f"real robot unavailable: {reason}")
+        return None
+    await rt.select_environment("real")
+    await rt.robot_connect()
+    for _ in range(50):
+        if rt.robot_state()["connected"]:
+            break
+        await asyncio.sleep(0.1)
+    await asyncio.sleep(2.2)  # one observation-rate window
+    st = rt.robot_state()
+    print(f"link: {st.get('fps')} Hz observations, newest {st.get('age_s')} s old")
+    return rt.observed_backend("real")
+
+
+async def arm_robot(rt: Runtime, backend: Any, yes: bool) -> tuple[Any, Any] | None:
+    """Load the VLA, ask for ARM, arm: (provider, live port), or None."""
+    reason = backend.arm_reason()
+    if reason:
+        print(f"cannot arm: {reason}")
+        return None
+    provider = rt._vla_provider()  # noqa: SLF001
+    print("loading the VLA ...")
+    await asyncio.to_thread(provider.ensure_loaded)
+    if not yes:
+        ans = await asyncio.to_thread(input, "The robot will MOVE. Clear the area, hand on the stop. Type ARM: ")
+        if ans.strip() != "ARM":
+            print("not armed")
+            return None
+    rt.robot_arm()
+    port = rt._live_port(lambda: "servo-mission")  # noqa: SLF001
+    if port is None:
+        print("no live port (not armed?)")
+        return None
+    await port.refresh()
+    return provider, port
+
+
 async def main(a: argparse.Namespace) -> int:
     cfg = load_servo_config(a.servo)
     rt = Runtime(load_config(a.config, overrides=overrides(cfg, a)))
     log = RunLog(ROOT / cfg.log_dir / time.strftime("%Y%m%d_%H%M%S"))
     rec: Recorder | None = None
+    live: asyncio.Task | None = None
     try:
-        reason = rt.environment_reason("real")
-        if reason:
-            print(f"real robot unavailable: {reason}")
+        backend = await connect(rt)
+        if backend is None:
             return 2
-        await rt.select_environment("real")
-        await rt.robot_connect()
-        for _ in range(50):
-            if rt.robot_state()["connected"]:
-                break
-            await asyncio.sleep(0.1)
-        await asyncio.sleep(2.2)  # one observation-rate window
-        st = rt.robot_state()
-        print(f"link: {st.get('fps')} Hz observations, newest {st.get('age_s')} s old")
-        backend = rt.observed_backend("real")
-        print("loading YOLO ...")
-        from lekiwi_control.servo.yolo import YoloDetector  # noqa: PLC0415
+        if a.display_data:
+            from lerobot.utils.rerun_visualization import init_rerun  # noqa: PLC0415
 
-        detector = await asyncio.to_thread(YoloDetector, cfg.yolo)
+            init_rerun("lekiwi_servo")
+            log.rerun = True
+            live = asyncio.get_running_loop().create_task(stream(backend, cfg.yolo.frames_bgr))
+        print(f"loading {cfg.detector} ...")
+        from lekiwi_control.servo.detector import make_detector  # noqa: PLC0415
+
+        detector = await asyncio.to_thread(make_detector, cfg)
         await asyncio.to_thread(startup_check, backend, detector, cfg, log)
         if a.check or not a.arm:
             if not a.check:
@@ -178,24 +274,10 @@ async def main(a: argparse.Namespace) -> int:
         if ph and not a.allow_placeholder_goals:
             print(f"goals not measured yet: {ph} (configs/servo.yaml); refusing to move")
             return 2
-        reason = backend.arm_reason()
-        if reason:
-            print(f"cannot arm: {reason}")
+        armed = await arm_robot(rt, backend, a.yes)
+        if armed is None:
             return 2
-        provider = rt._vla_provider()  # noqa: SLF001
-        print("loading SmolVLA ...")
-        await asyncio.to_thread(provider.ensure_loaded)
-        if not a.yes:
-            ans = await asyncio.to_thread(input, "The robot will MOVE. Clear the area, hand on the stop. Type ARM: ")
-            if ans.strip() != "ARM":
-                print("not armed")
-                return 2
-        rt.robot_arm()
-        port = rt._live_port(lambda: "servo-mission")  # noqa: SLF001
-        if port is None:
-            print("no live port (not armed?)")
-            return 2
-        await port.refresh()
+        provider, port = armed
         if a.video:
             rec = Recorder(backend, (log.dir or Path(".")) / "video", cfg.yolo.frames_bgr)
             rec.start()
@@ -205,15 +287,25 @@ async def main(a: argparse.Namespace) -> int:
         async def confirm(what: str) -> None:
             await asyncio.to_thread(input, f"  next: {what} - Enter to go, Ctrl+C to stop ")
 
+        judge = None
+        if a.judge != "local":
+            from lekiwi_control.servo.judge import ClaudeJudge  # noqa: PLC0415
+
+            judge = ClaudeJudge(a.judge, a.judge_usd, lambda m: log.event("judge_log", msg=m))
+            cfg.push_watch_s = 0.0  # the judge looks after the VLA instead
+        if a.gui:
+            open_tuner(rt.config.script.smolvla, provider, port)
         mission = ServoMission(port, Eyes(port, detector, cfg, log), settings, cfg,
-                               confirm=confirm if a.step else None, time_limit_s=a.time_limit)
+                               confirm=confirm if a.step else None, time_limit_s=a.time_limit, judge=judge)
         out = await mission.run()
-        print(f"mission end: {out}")
+        print(f"mission end: {out}" + (f", Claude judge ~${judge.spent:.3f}" if judge else ""))
         return 0 if out["end"] in ("field_empty", "time_limit") else 1
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("\nstopping")
         return 130
     finally:
+        if live is not None:
+            live.cancel()
         if rec is not None:
             rec.close()
         await rt.shutdown()  # stops the base, disarms, disconnects

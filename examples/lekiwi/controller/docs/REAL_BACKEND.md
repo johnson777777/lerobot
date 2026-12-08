@@ -129,7 +129,7 @@ Never run the probe, the dashboard (connected) and `lerobot-record` together; se
 ## Whole arm (VLA runs and arm poses, NOT yet run on the robot)
 
 - **Gate 4**: `real.motion.arm_enabled: true`. Without it, any arm key other than the gripper is refused (`InvalidInput`).
-- Every joint target is limited to `real.motion.arm_max_step_deg` (default 15) from the joint's **observed** position, per command: a bad target cannot make the arm jump; the arm moves toward it over several commands.
+- Every joint target is limited to `real.motion.arm_max_step_deg` (default 15) from the joint's **observed** position, per command: a bad target cannot make the arm jump; the arm moves toward it over several commands. `null` turns the limit off (targets sent as given): the observed position lags 0.1-0.2 s on a ~18 Hz link, so the limit pulls a fast arm back (stutter) and the VLA sees an arm lagging its actions far more than in its training data (2026-12-09).
 - Gripper with gate 4: clamped to `gripper_range` if set, else 0-100.
 - **Arm hold**: after an arm command, base commands carry the last **commanded** joints (not the observed ones, which sag). Arming resets this.
 - Used by `arm_pose` (home / carry) and the VLA skills (`script.policy: smolvla`). The VLA's base keys are dropped: the base is forced to zero during a VLA run.

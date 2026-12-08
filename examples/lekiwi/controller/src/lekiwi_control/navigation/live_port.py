@@ -83,9 +83,12 @@ class LiveCirclePort:
         if not token:
             raise PermissionError("command ownership revoked")
         lim = self.limits
-        cmd = (max(-lim.max_vx_m_s, min(lim.max_vx_m_s, vx)), max(-lim.max_vy_m_s, min(lim.max_vy_m_s, vy)),
-               max(-lim.max_wz_deg_s, min(lim.max_wz_deg_s, wz_deg_s)))
-        out, reasons = self.state.keep_in.filter(cmd, self.state.odom)
+        if self._safe():
+            cmd = (max(-lim.max_vx_m_s, min(lim.max_vx_m_s, vx)), max(-lim.max_vy_m_s, min(lim.max_vy_m_s, vy)),
+                   max(-lim.max_wz_deg_s, min(lim.max_wz_deg_s, wz_deg_s)))
+            out, reasons = self.state.keep_in.filter(cmd, self.state.odom)
+        else:  # real.safety false: no velocity limits, no keep-in fence
+            out, reasons = (vx, vy, wz_deg_s), []
         ttl = min(lim.max_ttl_ms / 1000.0, max(2.5 * self.dt, 0.2))
         action: dict[str, float] = {"x.vel": out[0], "y.vel": out[1], "theta.vel": out[2]}
         if arm:
@@ -100,10 +103,13 @@ class LiveCirclePort:
             p = await self.act(0.0, 0.0, 0.0)
         return p
 
+    def _safe(self) -> bool:
+        return bool(getattr(getattr(self._b, "cfg", None), "safety", True))
+
     # ---------------------------------------------------------- observation
     async def _observe(self, reasons: tuple[str, ...]) -> Perception:
         age = getattr(self._b, "age_s", None)
-        if age is None or age > self.stale_s:
+        if self._safe() and (age is None or age > self.stale_s):
             await self._safe_stop()
             raise NavError(f"observations stale ({age} s)")
         obs = await self._b.get_observation()

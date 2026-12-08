@@ -76,9 +76,11 @@ class RealMotionConfig(BaseModel):
     gripper_enabled: bool = False
     gripper_range: tuple[float, float] | None = None  # (closed, open) in LeRobot 0-100 units
     # Whole arm (VLA runs, arm poses): all `arm_*.pos` accepted only if enabled; each joint target is
-    # limited to `arm_max_step_deg` away from the observed position per command (no jumps).
+    # limited to `arm_max_step_deg` away from the observed position per command (no jumps); null = no limit,
+    # the targets go out as the policy made them (2026-12-09: the observed position lags 0.1-0.2 s on this link, so
+    # the limit pulled a fast arm back = stutter, and the VLA saw a lagging arm it never saw in training).
     arm_enabled: bool = False
-    arm_max_step_deg: float = Field(15.0, gt=0)
+    arm_max_step_deg: float | None = Field(15.0, gt=0)
 
 
 class OdomScale(BaseModel):
@@ -95,6 +97,10 @@ class RealConfig(BaseModel):
     Read-only unless `motion.enabled` and armed."""
 
     remote_ip: str | None = None  # set in configs/local.yaml, never committed
+    # false = every runtime check off (operator's choice, 2026-12-09): no stale-observation / odometry-gap disarm,
+    # no arming rate / age check, no clamping of base velocities, gripper or arm steps, no NaN check, no keep-in
+    # fence, no stale stop in the live port. Commands go out as given; only the Pi's 500 ms watchdog is left.
+    safety: bool = True
     port_zmq_cmd: int = 5555
     port_zmq_observations: int = 5556
     connect_timeout_s: int = Field(5, ge=1)
@@ -216,7 +222,10 @@ class SmolVlaConfig(BaseModel):
     subfolder: str | None = "checkpoint-030000"     # checkpoint dir inside a Hub repo (only it is downloaded)
     revision: str | None = None                     # Hub revision (default: main)
     fps: float = Field(30.0, gt=0)                  # action rate of the training data
-    n_action_steps: int | None = Field(None, ge=1)  # actions used per chunk; null = the policy's own
+    # lerobot RTC engine settings (lerobot-rollout --inference.rtc.* / --inference.queue_threshold / --fps)
+    rtc_horizon: int = Field(10, ge=1)              # rtc.execution_horizon
+    max_guidance_weight: float = Field(10.0, gt=0)  # rtc.max_guidance_weight
+    queue_threshold: int = Field(30, ge=0)          # request the next chunk when this many actions are left
 
 
 class DryRunConfig(BaseModel):

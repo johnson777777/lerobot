@@ -22,7 +22,7 @@ from lekiwi_control.perception.detections import CategoryMap
 from lekiwi_control.servo.config import COMP_START_POSE, ServoConfig
 from lekiwi_control.servo.mission import ServoMission
 from lekiwi_control.servo.servo import Eyes, RunLog, ServoError, approach_item, pixel_servo, track
-from lekiwi_control.servo.vision import Det, confirm, floor_item, in_container
+from lekiwi_control.servo.vision import Det, WorldMap, confirm, floor_item, in_container, typed
 from lekiwi_control.skills import SkillSettings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +88,7 @@ class FakePort:
         return dict(self.w.arm)
 
     async def act(self, vx: float, vy: float, wz: float, arm: dict[str, float] | None = None) -> Perception:
+        await asyncio.sleep(0.002)  # yield like LivePort.act (asyncio.sleep(dt)): detection on the move runs meanwhile
         self.acts += 1
         if self.fail_after is not None and self.acts > self.fail_after:
             raise Conflict("observations stale (0.5 s): disarmed")
@@ -236,6 +237,28 @@ def test_in_container_and_floor_rules() -> None:
     assert floor_item(screw, cfg)
 
 
+def test_typed_drops_the_robots_own_parts_and_nested_items() -> None:
+    """Real run 2026-12-09 with OWLv2: gripper bolts as `screw`, the red marker's cap as `screw`."""
+    cfg = servo_cfg()
+    wrist = typed([{"label": "screw", "score": 0.2, "box": (0.62, 0.30, 0.66, 0.36)},        # bolt on the gripper
+                   {"label": "red_marker", "score": 0.7, "box": (0.00, 0.40, 0.13, 0.50)},
+                   {"label": "screw", "score": 0.2, "box": (0.09, 0.42, 0.12, 0.48)},        # the marker's cap
+                   {"label": "screw", "score": 0.3, "box": (0.30, 0.60, 0.34, 0.65)}], "wrist", cfg)  # a real screw
+    assert [(d.label, d.box[0]) for d in wrist] == [("red_marker", 0.0), ("screw", 0.30)]
+    front = typed([{"label": "screw", "score": 0.4, "box": (0.40, 0.30, 0.42, 0.33)},        # gripper, above the floor
+                   {"label": "white_bin", "score": 0.6, "box": (0.30, 0.55, 0.50, 0.92)}], "front", cfg)
+    assert [d.label for d in front] == ["white_bin"]
+
+
+def test_map_never_offers_an_item_next_to_a_known_box() -> None:
+    m = WorldMap(servo_cfg())  # box_keepout_m 0.25
+    m.add(Det("wrist", "red_marker", 0.9, (0.2, 0.4, 0.3, 0.5), "item", "markers"), (0.60, 0.0))  # seen without box
+    m.add(Det("front", "screw", 0.9, (0.4, 0.8, 0.45, 0.85), "item", "screws"), (0.30, 0.30))
+    assert len(m.candidates()) == 2
+    m.add(Det("front", "white_bin", 0.9, (0.3, 0.5, 0.6, 0.95), "container", "markers"), (0.50, 0.0))
+    assert [s.category for s in m.candidates()] == ["screws"]
+
+
 def test_confirm_drops_flicker_and_keeps_cameras_apart() -> None:
     a = Det("front", "screw", 0.8, (0.1, 0.8, 0.2, 0.9), "item", "screws")
     a2 = Det("front", "screw", 0.6, (0.11, 0.8, 0.21, 0.9), "item", "screws")
@@ -287,6 +310,29 @@ def test_approach_hands_over_to_the_wrist() -> None:
     assert res["status"] == "handoff", res
 
 
+def test_approach_drives_on_the_move_smoothly() -> None:
+    """Item 0.85 m ahead, 20 deg left: one continuous drive (turn and drive blended, ramped), no stop-and-look."""
+    cfg = servo_cfg()
+    world = World([Obj("tool_cutter", (0.80, 0.29))])
+    port, eyes = make(world, cfg)
+    run(eyes.look("start"))
+    target = eyes.map.nearest(port.latest().odom)
+    cmds: list[tuple[float, float]] = []
+    act = port.act
+
+    async def record(vx: float, vy: float, wz: float, arm: Any = None) -> Perception:
+        cmds.append((vx, wz))
+        return await act(vx, vy, wz, arm)
+
+    port.act = record  # type: ignore[method-assign]
+    assert run(approach_item(eyes, target, GRAB_AT))["status"] == "handoff"
+    first = next(i for i, (vx, _) in enumerate(cmds) if vx > 0.005)
+    span = cmds[first:next((i for i in range(first, len(cmds)) if cmds[i][0] <= 0.0), len(cmds))]
+    assert sum(vx for vx, _ in span) * port.dt > 0.4                    # most of the ~0.6 m in one go, no stops
+    assert all(abs(b[0] - a[0]) <= 0.15 * port.dt * 2 + 1e-9 for a, b in zip(span, span[1:], strict=False))  # ramped
+    assert any(vx > 0.01 and abs(wz) > 0.5 for vx, wz in span) or all(abs(wz) <= 0.5 for _, wz in span)
+
+
 # ----------------------------------------------------------------------------------------------------- mission
 def test_mission_sorts_everything_and_ends_when_the_field_is_empty() -> None:
     cfg = servo_cfg()
@@ -300,6 +346,27 @@ def test_mission_sorts_everything_and_ends_when_the_field_is_empty() -> None:
     assert [o.state for o in world.items] == ["sorted", "sorted"], out
     assert out["sorted"] == 2 and out["grab_ok"] == 2
     assert "Grab the screw" in vla.calls and "Place the marker in the white bin" in vla.calls
+
+
+def test_mission_gives_up_on_a_phantom_after_one_approach(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Front sees it, the wrist never does (real run 2026-12-09: tripod feet as red_marker): one approach, then skip."""
+    import lekiwi_control.servo.mission as mission_mod
+
+    cfg = servo_cfg(max_failures=2)
+    world = World([Obj("red_marker", (0.60, 0.0))], boxes={"white_bin": (-0.95, 0.0)})
+    port, eyes = make(world, cfg)
+    see = eyes.detector.detect_many
+    eyes.detector.detect_many = lambda imgs: [see(imgs)[0], []]  # the wrist sees nothing
+    calls = []
+
+    async def counted(*a: Any, **k: Any) -> Any:
+        calls.append(1)
+        return await approach_item(*a, **k)
+
+    monkeypatch.setattr(mission_mod, "approach_item", counted)
+    out = run(ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock, time_limit_s=3000).run())
+    assert out["end"] == "field_empty" and out["skipped"] == 1 and len(calls) == 1, out
+    assert math.hypot(port.odom.x - 0.60, port.odom.y) > 0.15  # never crept onto it
 
 
 def test_mission_skips_an_item_it_keeps_missing() -> None:
@@ -323,6 +390,126 @@ def test_mission_skips_an_item_it_keeps_missing() -> None:
     out = run(m.run())
     assert out["grab_attempts"] == 2 and out["skipped"] == 1, out
     assert out["end"] == "field_empty"
+
+
+def test_mission_repositions_when_the_vla_pushes_the_item_away() -> None:
+    """First VLA run knocks the screw 25 cm ahead: the front camera sees it there, the VLA stops, the base moves onto
+    it and the second run grabs it."""
+    cfg = servo_cfg(max_failures=1, push_watch_s=0.005)
+    world = World([Obj("screw", (0.70, 0.0))], boxes={"green_box": (0.0, -0.95)})
+    port, eyes = make(world, cfg)
+
+    class Pusher(FakeVla):
+        def make(self, kind: str, instruction: str, params: dict[str, Any]) -> Any:
+            if kind != "pick" or any(c.startswith("Grab") for c in self.calls):
+                return super().make(kind, instruction, params)
+            self.calls.append(instruction)
+            w = self.w
+
+            class Run:
+                name, mock = "push", True
+
+                def step(self, t: float, arm: dict[str, float]) -> dict[str, float]:
+                    o = w.items[0]
+                    if t > 0.2 and math.dist(to_frame(w.pose, o.xy), GRAB_AT) <= 0.05:
+                        f, l_ = GRAB_AT[0] + 0.25, GRAB_AT[1]
+                        c, s_ = math.cos(w.pose.yaw), math.sin(w.pose.yaw)
+                        o.xy = (w.pose.x + c * f - s_ * l_, w.pose.y + s_ * f + c * l_)
+                    away = {k: v + 30.0 for k, v in COMP_START_POSE.items() if k != GRIP}  # down at the item
+                    return {**away, GRIP: 30.0}
+
+            return Run()
+
+    vla = Pusher(world)
+    out = run(ServoMission(port, eyes, settings(vla), cfg, clock=port.clock, time_limit_s=3000).run())
+    assert world.items[0].state == "sorted" and out["grab_ok"] == 1 and out["skipped"] == 0, out
+    assert out["grab_attempts"] == 2 and sum(c.startswith("Grab") for c in vla.calls) == 2, (out, vla.calls)
+
+
+class WorldJudge:
+    """Fake Claude judge: answers from the fake world's truth."""
+
+    def __init__(self, world: World, fail: bool = False) -> None:
+        self.w, self.fail, self.calls, self.spent = world, fail, 0, 0.0
+
+    def after_grab(self, images: Any, cat: str) -> Any:
+        from lekiwi_control.servo.judge import AfterGrab
+
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("no network")
+        if any(o.state == "held" for o in self.w.items):
+            return AfterGrab(holding=cat.rstrip("s"), target="none", reason="held")
+        return AfterGrab(holding="none", target="front", reason="pushed ahead")
+
+
+def test_judge_catches_a_push_the_gripper_hides_and_the_mission_regrabs() -> None:
+    """No push watch; the VLA knocks the screw ahead and ends at home with the gripper half open (reads like
+    holding). The judge says nothing is held and the screw is in front: reposition, grab again."""
+    cfg = servo_cfg(max_failures=1, push_watch_s=0.0)
+    world = World([Obj("screw", (0.70, 0.0))], boxes={"green_box": (0.0, -0.95)})
+    port, eyes = make(world, cfg)
+
+    class PushHome(FakeVla):
+        def make(self, kind: str, instruction: str, params: dict[str, Any]) -> Any:
+            if kind != "pick" or any(c.startswith("Grab") for c in self.calls):
+                return super().make(kind, instruction, params)
+            self.calls.append(instruction)
+            w = self.w
+
+            class Run:
+                name, mock = "push", True
+
+                def step(self, t: float, arm: dict[str, float]) -> dict[str, float]:
+                    o = w.items[0]
+                    if math.dist(to_frame(w.pose, o.xy), GRAB_AT) <= 0.05:
+                        c, s_ = math.cos(w.pose.yaw), math.sin(w.pose.yaw)
+                        f, l_ = GRAB_AT[0] + 0.25, GRAB_AT[1]
+                        o.xy = (w.pose.x + c * f - s_ * l_, w.pose.y + s_ * f + c * l_)
+                    return {**COMP_START_POSE, GRIP: 30.0}
+
+            return Run()
+
+    vla, judge = PushHome(world), WorldJudge(world)
+    out = run(ServoMission(port, eyes, settings(vla), cfg, clock=port.clock, time_limit_s=3000, judge=judge).run())
+    assert world.items[0].state == "sorted" and out["grab_ok"] == 1 and out["skipped"] == 0, out
+    assert out["grab_attempts"] == 2 and judge.calls == 2, (out, judge.calls)
+
+
+def test_a_failing_judge_falls_back_to_the_local_check() -> None:
+    cfg = servo_cfg()
+    world = World([Obj("screw", (0.75, 0.25))], boxes={"green_box": (0.10, -0.95)})
+    port, eyes = make(world, cfg)
+    judge = WorldJudge(world, fail=True)
+    out = run(ServoMission(port, eyes, settings(FakeVla(world)), cfg, clock=port.clock, time_limit_s=3000,
+                           judge=judge).run())
+    assert out["end"] == "field_empty" and out["sorted"] == 1 and judge.calls >= 1, out
+
+
+def test_claude_judge_builds_its_request_offline() -> None:
+    """The real ClaudeJudge (auto_pilot.py prompt + auto_ref images) with the API call replaced."""
+    import base64
+
+    import cv2
+    from lekiwi_control.servo.judge import AfterGrab, ClaudeJudge
+
+    judge = ClaudeJudge("haiku", 1.0, print)
+    seen: dict[str, Any] = {}
+
+    def ask(content: list[dict[str, Any]], schema: Any) -> Any:
+        seen["content"], seen["schema"] = content, schema
+        return AfterGrab(holding="none", target="wrist", reason="test")
+
+    judge.pilot.ask = ask
+    red = np.zeros((480, 640, 3), np.uint8)
+    red[..., 0] = 255  # RGB red
+    v = judge.after_grab({"front": red, "wrist": red}, "screws")
+    assert v.target == "wrist" and seen["schema"] is AfterGrab and judge.pilot.model == "claude-haiku-5-5"
+    imgs = [b for b in seen["content"] if b["type"] == "image"]
+    assert len(imgs) >= 8  # catalog + held references + the two live frames
+    live = cv2.imdecode(np.frombuffer(base64.standard_b64decode(imgs[-1]["source"]["data"]), np.uint8), 1)
+    assert live[..., 2].mean() > 200 and live[..., 0].mean() < 50  # still red after RGB -> jpeg (BGR)
+    assert "grab a screw" in seen["content"][-1]["text"]
 
 
 def test_colour_fallback_finds_the_green_box() -> None:
