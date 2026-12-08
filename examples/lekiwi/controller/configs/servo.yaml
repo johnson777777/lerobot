@@ -1,0 +1,38 @@
+# Visual-servo mission (scripts/run_servo.py, src/lekiwi_control/servo). Every field and default:
+# src/lekiwi_control/servo/config.py.
+#
+# Goals: normalized pixels (u right, v down) of real 640x480 frames, where the item (grab, wrist camera, box centre)
+# or the box (place, front camera, middle of its top edge) sits in the FIRST frame of the Maxwell-HSU/lekiwi-comp
+# episodes (base still, arm at `pose`). At goal: |du| <= tol_u (default tol) and |dv| <= tol.
+# Values: medians of this YOLO (+ colour fallback) on the first frames of episodes 0-~150 (video files 0-5),
+# 2026-12-08; tolerances ~ the demos' p25-p75 half-spread. To replace with the full-set numbers when available.
+# Grab goals are corrected to the commanded pan (2.2 deg): the start pan varies +-12 deg between demos and moves the
+# wrist view (item v +0.0079 per deg of pan, u +0.0018; fitted on the 71 grab starts with a detection).
+# Place z: the height of the box's top edge for the step-size model; it must be one the front ray at that pixel can
+# meet (the camera is 0.07 m up and looks 10 deg up): the config refuses goals without a usable Jacobian.
+# measured: false would make the run refuse to arm (placeholder).
+
+yolo:
+  repo: SHINE676767/lekiwi-yolo
+  file: best.pt
+  imgsz: 960
+  conf: 0.4
+  frames_bgr: false        # true only if logs/servo/<run>/startup_front.jpg shows red and blue swapped
+
+goals:
+  markers:                 # grab n=27 (u p25-p75 0.16-0.26, v 0.36-0.52); place n=27 (white bin)
+    grab:  {camera: wrist, point: centre, u: 0.225, v: 0.51, tol: 0.09, tol_u: 0.06, measured: true}
+    place: {camera: front, point: top,    u: 0.43, v: 0.53, tol: 0.03, tol_u: 0.10, z: 0.10, measured: true}
+    holding_min: 5.0       # grab ends: marker 7.0-7.4 (p5-p50)
+  screws:                  # grab n=20 (u 0.20-0.32, v 0.25-0.42); place n=33 (colour: top 0.73-0.75, u 0.4-0.9)
+    grab:  {camera: wrist, point: centre, u: 0.26, v: 0.425, tol: 0.08, tol_u: 0.06, measured: true}
+    place: {camera: front, point: top,    u: 0.55, v: 0.74, tol: 0.03, tol_u: 0.20, z: 0.05, measured: true}
+    holding_min: 2.4       # grab ends: screw 2.6-3.0, empty 1.8-2.0: the wrist check matters most here
+  tools:                   # grab n=24 (u 0.15-0.22, v 0.28-0.47); place n=35 (blue box)
+    grab:  {camera: wrist, point: centre, u: 0.20, v: 0.46, tol: 0.09, tol_u: 0.05, measured: true}
+    place: {camera: front, point: top,    u: 0.35, v: 0.73, tol: 0.03, tol_u: 0.10, z: 0.05, measured: true}
+    holding_min: 3.5       # grab ends: tool 4.5-6.2
+
+keep_in_radius_m: 0.5      # odometry fence around the start spot. Comp arena 108 x 72 cm inside (user 2026-12-08):
+                           # start where the comp robot stands, ~24 cm south of the centre facing north
+time_limit_s: 600

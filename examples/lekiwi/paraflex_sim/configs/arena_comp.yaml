@@ -1,0 +1,32 @@
+# MuJoCo only: the competition arena of Maxwell-HSU/lekiwi-comp (2026-12-08), for the visual-servo mission
+# (controller/scripts/sim_servo.py, which also places the objects: COMP_LAYOUT there).
+# Sources: the user (2026-12-08: panels 35 cm wide, 1 cm gaps, 2 x 3 of them, ~72 x 108 cm; boxes north / west / east,
+# objects on an arc, the robot near the centre) and lerobot-c1's reading of the user's top-view photo (2026-12-08,
+# homography to 108 x 72 cm, junctions within ~2 cm). No measured scene file of the real arena exists yet.
+# [P] = placeholder: a choice of this file, not a measurement and not a user decision.
+base: arena_final.yaml
+background:
+  color_srgb: [0.74, 0.74, 0.73]     # light grey matte floor sheet [P: colour not fitted to the cameras]
+  arena:
+    centre: [0.0, 0.0]               # world origin = arena centre; x east, y north
+    inner_size: [1.08, 0.72]         # USER 2026-12-08: inside size; north wall 3 panels, west and east walls 2 panels
+    open: [south]                    # USER 2026-12-08: no south wall
+    height: 0.35                     # USER 2026-12-08
+    thickness: 0.01
+    color_srgb: [0.05, 0.05, 0.05]
+    panels:
+      width: 0.35
+      gap: 0.01
+      # thin bright rods at the junctions with black connector caps / clips (photo, comp front frames) [P sizes]
+      pole: {radius: 0.005, color_srgb: [0.85, 0.85, 0.85], foot_radius: 0.05, foot_srgb: [0.05, 0.05, 0.05]}
+    pairing: ~
+export:
+  offset_set: H                      # the Isaac real2sim calibration (2026-12-07); lekiwi-comp shares it
+cameras:
+  front:
+    # calibrated (3 floor tags 2026-12-06, turned +3.25 deg 2026-12-07) as quoted by the real2sim session from brev's
+    # live paraflex.yaml; before or after the turn not checked here. 8.7 deg up (CAD 10).
+    pos: [0.00071, 0.11783, 0.02977]
+    rot: [0.65148, 0.75852, 0.01202, 0.00843]
+verification:
+  overview: {pos: [0.0, -1.05, 1.35], look_at: [0.0, 0.02, 0.0]}   # from above the south side, the whole arena in view

@@ -1,0 +1,167 @@
+"""Settings of the visual-servo mission (configs/servo.yaml).
+
+Goals are PIXELS (normalized u right, v down, 0..1) of real frames: where the item (grab, wrist camera) or the box (place,
+front camera) sits in the first frame of the Maxwell-HSU/lekiwi-comp episodes, which all start with the base standing
+still at the arm pose `pose`. "At goal" is decided in pixels only; the camera models (sim-calibrated, lekiwi-all home
+pose, distortion unknown) only size the steps and place sightings on the odometry map.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+from ..core.align_config import FRONT, WRIST_HOME, CameraModelConfig
+
+# lekiwi-comp: median arm state at the first frame of all 400 episodes (grab and place alike, base still);
+# pan varies +-12 deg between episodes, everything else < 2 deg.
+COMP_START_POSE = {"arm_shoulder_pan.pos": 2.2, "arm_shoulder_lift.pos": -103.1, "arm_elbow_flex.pos": 96.2,
+                   "arm_wrist_flex.pos": 73.6, "arm_wrist_roll.pos": 0.0, "arm_gripper.pos": 2.0}
+
+
+class YoloConfig(BaseModel):
+    repo: str = "SHINE676767/lekiwi-yolo"   # Hub repo, or a local directory holding `file`
+    file: str = "best.pt"
+    imgsz: int = Field(960, gt=0)            # as trained
+    conf: float = Field(0.4, ge=0, le=1)
+    device: str | None = None                # None: ultralytics picks (GPU if any)
+    # LeKiwiClient frames: the host's OpenCV camera converts to RGB, JPEG-encodes that array as if BGR and the
+    # client decodes it the same way, so the client returns RGB (lekiwi-comp, recorded through the client, decodes
+    # with true colours). True only if the startup snapshot shows red and blue swapped.
+    frames_bgr: bool = False
+
+
+class PixelGoal(BaseModel):
+    camera: Literal["front", "wrist"]
+    point: Literal["centre", "top", "bottom"] = "centre"  # which point of the box is compared
+    u: float = Field(ge=0, le=1)
+    v: float = Field(ge=0, le=1)
+    tol: float = Field(0.05, gt=0)   # at goal: |dv| <= tol and |du| <= tol_u (normalized)
+    tol_u: float | None = Field(None, gt=0)  # horizontal tolerance if different (the boxes' u varies a lot in the demos)
+    z: float = Field(0.0, ge=0)      # height of that point above the floor (step-size model only)
+    measured: bool = False           # False: placeholder guess, not from the demos
+
+
+    def tols(self) -> tuple[float, float]:
+        return (self.tol_u or self.tol, self.tol)
+
+
+class CategoryGoals(BaseModel):
+    grab: PixelGoal
+    place: PixelGoal
+    # after the grab VLA: the gripper reads above this when it holds the item (lekiwi-comp grab ends: screw ~3.0,
+    # tool ~5-6, marker ~7.4; empty rest 1.8-2.0)
+    holding_min: float = Field(2.4, ge=0)
+
+
+class ColourBox(BaseModel):
+    """HSV range (OpenCV: H 0-180) of a box with a distinctive colour, the fallback when YOLO misses it."""
+
+    lo: tuple[int, int, int]
+    hi: tuple[int, int, int]
+
+
+class ScanConfig(BaseModel):
+    step_deg: float = Field(40.0, gt=0, le=90)   # front HFOV ~70 deg (f 460 px at 640)
+    settle_s: float = Field(0.4, ge=0)           # base still before the frames are used
+    frames: int = Field(2, ge=1)                 # detections must be in all of them
+    empty_sweeps: int = Field(2, ge=1)           # full turns without an unsorted item -> field empty
+
+
+class ApproachConfig(BaseModel):
+    # wrist at the start pose sees the floor ~0.15-0.33 m ahead (model); the front from ~0.35 m (its bottom row)
+    handoff_m: float = Field(0.36, gt=0)         # item this close (front estimate): creep until the wrist sees it
+    max_step_m: float = Field(0.25, gt=0)        # drive at most this far between looks
+    creep_m: float = Field(0.04, gt=0)           # item lost below the front image: creep forward to find it
+    creep_steps: int = Field(4, ge=0)
+    gate_m: float = Field(0.25, gt=0)            # a sighting this close to the tracked position is the same item
+    box_far_v: float = Field(0.95, gt=0, le=1)   # box bottom edge above this row: still far (front estimate)
+    max_steps: int = Field(12, ge=1)
+    turn_tol_deg: float = Field(1.0, gt=0)
+
+
+class PixelServoConfig(BaseModel):
+    gain: float = Field(0.8, gt=0, le=1)
+    max_iters: int = Field(6, ge=1)
+    max_drive_m: float = Field(0.10, gt=0)
+    max_turn_deg: float = Field(15.0, gt=0)
+    min_drive_m: float = Field(0.006, ge=0)       # smaller steps are raised to this (drive_straight stops at 5 mm)
+    min_turn_deg: float = Field(0.8, ge=0)        # ... or to this turn
+    diverge_ratio: float = Field(1.15, gt=1)     # error grew by more than this (+0.01) after a move...
+    diverge_count: int = Field(2, ge=1)          # ...this many times in a row -> stop (sign / model wrong)
+    track_gate: float = Field(0.25, gt=0)        # normalized: the target's next sighting is this close to predicted
+
+
+class ServoConfig(BaseModel):
+    yolo: YoloConfig = Field(default_factory=YoloConfig)
+    # YOLO class -> item category (configs/categories.yaml names) ...
+    items: dict[str, str] = Field(default_factory=lambda: {
+        "red_marker": "markers", "blue_marker": "markers", "screw": "screws",
+        "big_screwdriver": "tools", "small_screwdriver": "tools", "tool_cutter": "tools"})
+    # ... and container class -> the category it takes
+    containers: dict[str, str] = Field(default_factory=lambda: {
+        "white_bin": "markers", "green_box": "screws", "blue_box": "tools"})
+    goals: dict[str, CategoryGoals]
+    pose: dict[str, float] = Field(default_factory=lambda: dict(COMP_START_POSE))
+    cameras: dict[str, CameraModelConfig] = Field(
+        default_factory=lambda: {"front": CameraModelConfig(**FRONT), "wrist": CameraModelConfig(**WRIST_HOME)})
+    scan: ScanConfig = Field(default_factory=ScanConfig)
+    approach: ApproachConfig = Field(default_factory=ApproachConfig)
+    servo: PixelServoConfig = Field(default_factory=PixelServoConfig)
+    front_floor_v_min: float = Field(0.62, ge=0, le=1)  # front: an item whose box bottom is above this row is not
+                                                         # on the floor (held, in a box, on the wall)
+    wrist_mask_u_min: float = Field(0.55, ge=0, le=1)    # wrist: the gripper (and a held item) is right of this
+    front_item_max_h: float = Field(0.25, gt=0)          # front: taller item boxes are not on the floor (poles)
+    wrist_item_max_area: float = Field(0.2, gt=0)        # wrist: larger item boxes are false (a screwdriver ~0.1)
+    container_max_area: float = Field(0.6, gt=0)         # larger container boxes are ignored as false
+    # Front camera: YOLO finds the green box at place distance in 4 of ~35 lekiwi-comp place starts; its colour is
+    # unmistakable (measured on those frames: H 27-30, S 88-101, V 177-188; blue box H 99-101, S 187-215). A box
+    # YOLO does not report is added from this colour mask (largest blob of at least colour_min_area of the image).
+    colour_boxes: dict[str, ColourBox] = Field(default_factory=lambda: {
+        "green_box": ColourBox(lo=(22, 55, 110), hi=(36, 170, 240)),
+        "blue_box": ColourBox(lo=(95, 140, 90), hi=(107, 255, 240))})
+    colour_min_area: float = Field(0.015, gt=0)
+    merge_radius_m: float = Field(0.10, gt=0)            # map: sightings this close are one object
+    max_failures: int = Field(2, ge=1)                   # grab attempts per item before it is skipped
+    backoff_m: float = Field(0.15, ge=0)                 # after a grab / place: back straight this far first
+    keep_in_radius_m: float = Field(1.0, gt=0)           # odometry fence around the start spot (arena centre)
+    time_limit_s: float = Field(600.0, gt=0)
+    log_dir: str = "logs/servo"
+
+    @model_validator(mode="after")
+    def _check(self) -> ServoConfig:
+        cats = set(self.items.values()) | set(self.containers.values())
+        missing = cats - set(self.goals)
+        if missing:
+            raise ValueError(f"servo goals missing for {sorted(missing)}")
+        for c in ("front", "wrist"):
+            if c not in self.cameras:
+                raise ValueError(f"camera model {c!r} missing")
+        from ..navigation.align import Pinhole  # noqa: PLC0415
+        from .vision import jacobian  # noqa: PLC0415
+
+        for cat, g in self.goals.items():
+            for k in ("grab", "place"):
+                goal = getattr(g, k)
+                jac = jacobian(Pinhole(self.cameras[goal.camera]), goal)
+                if jac is None or abs(float(jac[0, 0] * jac[1, 1] - jac[0, 1] * jac[1, 0])) < 1e-6:
+                    raise ValueError(f"goals.{cat}.{k}: the {goal.camera} ray at ({goal.u}, {goal.v}) does not meet "
+                                     f"the plane z={goal.z} m; the servo could not size its steps (lower z)")
+        return self
+
+    def container_for(self, category: str) -> str:
+        for cls, cat in self.containers.items():
+            if cat == category:
+                return cls
+        raise KeyError(category)
+
+    def placeholders(self) -> list[str]:
+        return [f"{c}.{k}" for c, g in self.goals.items() for k in ("grab", "place") if not getattr(g, k).measured]
+
+
+def load_servo_config(path: str | Path) -> ServoConfig:
+    with open(path) as f:
+        return ServoConfig.model_validate(yaml.safe_load(f) or {})

@@ -84,9 +84,10 @@ class AlignConfig(BaseModel):
     speed_m_s: float = Field(0.03, gt=0)
     wrist_mask_u_min: float = Field(0.55, ge=0, le=1)  # wrist boxes centred right of this are the gripper itself
     min_score: float = Field(0.03, ge=0)
-    # the real LeKiwi client delivers BGR frames (teammate, run_mission.py, 2026-12-07); the detector and the
-    # snapshots want RGB. Snapshot colours swapped on the robot -> flip this
-    real_frames_bgr: bool = True
+    # LeKiwiClient frames are RGB: the host's OpenCV camera converts to RGB, the host JPEG-encodes that array as if
+    # BGR and the client decodes it the same way (lekiwi-comp, recorded through the client, has true colours).
+    # True only if logs/align/*.jpg show red and blue swapped on the robot.
+    real_frames_bgr: bool = False
     snapshot_dir: str | None = "logs/align"   # one annotated jpg per look (what the robot saw and chose); None = off
     targets: dict[str, AlignTarget] = Field(default_factory=lambda: {k: AlignTarget(**v) for k, v in _targets().items()})
     cameras: dict[str, CameraModelConfig] = Field(
