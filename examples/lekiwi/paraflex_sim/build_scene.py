@@ -520,21 +520,61 @@ def build_room(cfg: dict, world: ET.Element, asset) -> None:
         (ax, ay), (iw, idp) = arena.get("centre", [0.0, 0.0]), arena["inner_size"]
         at, ah = arena.get("thickness", 0.02), arena.get("height", 0.6)
         ET.SubElement(asset, "material", name="arena_wall", rgba=rgba_srgb(arena["color_srgb"]), specular="0")
-        for name, pos, size in (
-            ("north", [ax, ay + idp / 2 + at / 2], [iw / 2 + at, at / 2]),
-            ("south", [ax, ay - idp / 2 - at / 2], [iw / 2 + at, at / 2]),
-            ("east", [ax + iw / 2 + at / 2, ay], [at / 2, idp / 2]),
-            ("west", [ax - iw / 2 - at / 2, ay], [at / 2, idp / 2]),
-        ):
-            ET.SubElement(
-                world,
-                "geom",
-                name=f"arena_{name}",
-                type="box",
-                pos=f([*pos, ah / 2]),
-                size=f([*size, ah / 2]),
-                material="arena_wall",
-            )
+        panels = arena.get("panels")  # fabric panels with gaps between them and a tripod pole at every junction
+        if not panels:
+            for name, pos, size in (
+                ("north", [ax, ay + idp / 2 + at / 2], [iw / 2 + at, at / 2]),
+                ("south", [ax, ay - idp / 2 - at / 2], [iw / 2 + at, at / 2]),
+                ("east", [ax + iw / 2 + at / 2, ay], [at / 2, idp / 2]),
+                ("west", [ax - iw / 2 - at / 2, ay], [at / 2, idp / 2]),
+            ):
+                ET.SubElement(
+                    world,
+                    "geom",
+                    name=f"arena_{name}",
+                    type="box",
+                    pos=f([*pos, ah / 2]),
+                    size=f([*size, ah / 2]),
+                    material="arena_wall",
+                )
+        else:
+            pw, gap = panels["width"], panels.get("gap", 0.01)
+            pole = panels.get("pole", {})
+            pr, foot = pole.get("radius", 0.006), pole.get("foot_radius", 0.05)
+            ET.SubElement(asset, "material", name="arena_pole", rgba=rgba_srgb(pole.get("color_srgb", [0.8, 0.8, 0.8])),
+                          specular="0.5")
+            ET.SubElement(asset, "material", name="arena_foot", rgba=rgba_srgb(pole.get("foot_srgb", [0.05, 0.05, 0.05])),
+                          specular="0.2")
+            # walls: (name, start corner, unit direction along the wall, outward normal, length)
+            x0, x1, y0, y1 = ax - iw / 2, ax + iw / 2, ay - idp / 2, ay + idp / 2
+            corners = set()
+            for name, (sx_, sy_), (dx, dy), (nx, ny), length in (
+                ("north", (x0, y1), (1, 0), (0, 1), iw),
+                ("south", (x0, y0), (1, 0), (0, -1), iw),
+                ("east", (x1, y0), (0, 1), (1, 0), idp),
+                ("west", (x0, y0), (0, 1), (-1, 0), idp),
+            ):
+                if name in arena.get("open", []):
+                    continue
+                n_p = max(1, round(length / (pw + gap)))
+                step = length / n_p
+                for k in range(n_p):
+                    c = (k + 0.5) * step
+                    half = (step - gap) / 2
+                    cx, cy = sx_ + dx * c + nx * at / 2, sy_ + dy * c + ny * at / 2
+                    size = [half, at / 2] if dx else [at / 2, half]
+                    ET.SubElement(world, "geom", name=f"arena_{name}{k}", type="box", pos=f([cx, cy, ah / 2]),
+                                  size=f([*size, ah / 2]), material="arena_wall")
+                for k in range(n_p + 1):
+                    corners.add((round(sx_ + dx * k * step + nx * (at + pr), 4), round(sy_ + dy * k * step + ny * (at + pr), 4)))
+            for i, (px, py) in enumerate(sorted(corners)):
+                ET.SubElement(world, "geom", name=f"arena_pole{i}", type="cylinder", pos=f([px, py, ah / 2 + 0.02]),
+                              size=f([pr, ah / 2 + 0.02]), material="arena_pole", contype="0", conaffinity="0")
+                for j in range(3):  # tripod feet: three dark legs on the floor
+                    a = 2 * math.pi * j / 3 + 0.3
+                    ET.SubElement(world, "geom", name=f"arena_foot{i}_{j}", type="capsule",
+                                  fromto=f([px, py, 0.012, px + foot * math.cos(a), py + foot * math.sin(a), 0.006]),
+                                  size="0.006", material="arena_foot", contype="0", conaffinity="0")
     sweep = bg.get("sweep") if wy is not None else None
     if sweep:
         r_s, n, st = sweep["radius"], sweep.get("strips", 8), 0.002

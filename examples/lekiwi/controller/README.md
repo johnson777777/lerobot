@@ -94,6 +94,58 @@ on the robot yet. Code: `navigation/align.py`, `skills/align.py`.
 VLA on the robot: `script.policy: smolvla` (+ `real.motion.arm_enabled`). Loads `script.smolvla.path` in-process
 (as `../paraflex_sim/eval_smolvla.py`); **not run yet**.
 
+### Visual servoing (no seat table): `scripts/run_servo.py`
+
+The competition version (2026-12-08): the robot starts at its comp spot (odometry origin; ~24 cm south of the arena
+centre facing north) and, until the field is empty, turns
+until it sees an item, drives to it, grabs it, finds the item's box, places it and returns to the start spot. Nothing is
+scripted per seat:
+- **Perception:** YOLOv8 `SHINE676767/lekiwi-yolo` on both cameras, with a colour fallback for the green and blue
+  boxes.
+- **Motion:** look-then-move steps on odometry.
+- **Goals:** pixels where the item (wrist) or the box (front) sat in the first frame of the `Maxwell-HSU/lekiwi-comp`
+  demos (`configs/servo.yaml`).
+- **Arm:** stays at the demos' start pose throughout.
+- **VLA:** a SmolVLA trained on lekiwi-comp, via the same VLA skill (stop rule, retries).
+
+The code is in `src/lekiwi_control/servo/` (module docstrings), and the tests are in `tests/test_servo.py` (a fake 2-D
+world, not a simulator).
+
+1. `pip install ultralytics` (AGPL-3.0, approved for this project).
+2. Read-only check: no motion. It prints the link rate, frame sizes, what YOLO sees with floor estimates, and the arm
+   offset from the start pose.
+   ```bash
+   python scripts/run_servo.py --check
+   ```
+   Open `logs/servo/<stamp>/startup_front.jpg`. The colours must be right: blue box blue, red marker red. If red and
+   blue are swapped, set `yolo.frames_bgr: true`. Then check the annotated pair (`0001_startup.jpg`).
+3. First run: one item on the floor, step by step, both cameras recorded:
+   ```bash
+   python scripts/run_servo.py --arm --step --video --policy <lekiwi-comp SmolVLA checkpoint>
+   ```
+   Every look is saved as `logs/servo/<stamp>/NNNN_<phase>.jpg`, showing all boxes, the target, the goal rectangle,
+   and the planned move. `events.jsonl` has one line per decision.
+   - The wrist servo's direction is unverified. If the pixel error grows twice in a row, the run stops by itself
+     ("error grew"). Check the snapshots before going on.
+4. Detections on the recording: `python scripts/overlay_servo.py logs/servo/<stamp>/video` writes
+   `video_detections.mp4`.
+5. Unattended: drop `--step` (and add `--yes`); `--time-limit` in seconds.
+
+Untested on the robot. The goals come from about 150 of the 400 demos. YOLO recall on lekiwi-comp first frames:
+- the item at grab start in the wrist view: 68%;
+- the box at place start in the front view: white bin 75%, blue box 100%, green box 12% (100% with the colour
+  fallback).
+
+In MuJoCo (stand-ins: segmentation instead of YOLO, the paraflex mock instead of SmolVLA; not evidence for the robot),
+on the comp arena (`../paraflex_sim/configs/arena_comp.yaml`: 108 x 72 cm, no south wall, fixed boxes, five items):
+
+    MUJOCO_GL=egl python scripts/sim_servo.py --out outputs/sim_servo/run1            # items at the photo spots
+    MUJOCO_GL=egl python scripts/sim_servo.py --layout random --seed 3 --out outputs/sim_servo/r3
+    python scripts/sim_servo.py --video-only outputs/sim_servo/run1                  # video.mp4 at any time
+
+State 2026-12-08: approach and wrist servo reach the goal; no item sorted yet (the grab check rejects the mock's grab,
+under investigation).
+
 ## Layout
 
 ```

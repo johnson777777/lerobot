@@ -51,6 +51,15 @@ OFFSET_SETS = {
         "wrist_flex": -0.264,
         "wrist_roll": -7.209,
     },
+    # Isaac real2sim calibration 2026-12-07 (brev ~/claude/real2sim/calib/CALIBRATION.md): replays the real data best;
+    # lekiwi-comp shares the calibration (same wrist-view jaw at equal readings, same floor-grasp height)
+    "H": {
+        "shoulder_pan": -8.835,
+        "shoulder_lift": 1.863,
+        "elbow_flex": 5.187,
+        "wrist_flex": 3.868,
+        "wrist_roll": -7.209,
+    },
 }
 # opening of one jaw (m) at gripper 0 % and 100 % (robot json jaw_opening_m; the ParaFlex source model)
 JAW_OPENING_M = (-0.0017, 0.025)
