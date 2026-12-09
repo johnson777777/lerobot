@@ -190,6 +190,9 @@ class ServoConfig(BaseModel):
     regrab_max: int = Field(2, ge=0)                     # pushed away: reposition the base and grab again this often
     max_failures: int = Field(2, ge=1)                   # grab attempts per item before it is skipped
     backoff_m: float = Field(0.15, ge=0)                 # after a grab / place: back straight this far first
+    carry_pan_deg: float = Field(30.0, ge=-90, le=90)    # carrying to the box: home pose with shoulder_pan turned this
+                                                         # far, so the held item stays out of the front camera; back to
+                                                         # home before the place. 0 = carry at home (old behaviour)
     keep_in_radius_m: float = Field(1.0, gt=0)           # odometry fence around the start spot (arena centre)
     time_limit_s: float = Field(600.0, gt=0)
     log_dir: str = "logs/servo"

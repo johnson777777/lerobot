@@ -54,6 +54,9 @@ def parse() -> argparse.Namespace:
                                      "pretrained_model dir); required with --arm")
     ap.add_argument("--subfolder", help="checkpoint subfolder inside the Hub repo")
     ap.add_argument("--time-limit", type=float)
+    ap.add_argument("--carry-pan", type=float, metavar="DEG",
+                    help="carrying to the box: turn shoulder_pan this far from home so the held item stays out of the "
+                         "front camera (servo.yaml carry_pan_deg, default 30; negative = the other side; 0 = off)")
     ap.add_argument("--video", action="store_true", help="record front and wrist mp4s into the run directory")
     ap.add_argument("--allow-placeholder-goals", action="store_true")
     ap.add_argument("--judge", choices=["local", "haiku", "sonnet"], default="local",
@@ -70,6 +73,9 @@ def parse() -> argparse.Namespace:
     return ap.parse_args()
 
 
+PAN = "arm_shoulder_pan.pos"
+
+
 def overrides(cfg: ServoConfig, a: argparse.Namespace) -> dict[str, Any]:
     smol: dict[str, Any] = {}
     if a.policy:
@@ -79,7 +85,8 @@ def overrides(cfg: ServoConfig, a: argparse.Namespace) -> dict[str, Any]:
         "environment": "dummy",
         "script": {
             "policy": "smolvla", "smolvla": smol,
-            "poses": {"home": dict(cfg.pose)},  # the VLA stop rule and arm_pose use the demo start pose
+            # the VLA stop rule and arm_pose use the demo start pose; carry = the same, arm turned to the side
+            "poses": {"home": dict(cfg.pose), "carry": {**cfg.pose, PAN: cfg.pose.get(PAN, 0.0) + cfg.carry_pan_deg}},
             # lekiwi-comp: grabs 7.0 s median, 12.6 s max; places 5.6 / 9.0 s
             "vla": {"attempt_timeout_s": 15.0, "gripper_empty_max": min(g.holding_min for g in cfg.goals.values())},
         },
@@ -183,9 +190,9 @@ def startup_check(backend: Any, detector: Any, cfg: ServoConfig, log: RunLog) ->
     print(f"saved: {log.dir}/startup_front.jpg, startup_wrist.jpg and the annotated pair")
 
 
-def open_tuner(smol: Any, provider: Any, port: Any) -> None:
+def open_tuner(smol: Any, provider: Any, get_port: Any) -> None:
     """Live panel with lerobot's own inference settings only (lerobot-rollout --inference.type=rtc): the RTC ones
-    apply from the next VLA run (a new engine per run), the denoising steps from the next chunk."""
+    apply from the next VLA run (a changed one rebuilds the engine), the denoising steps from the next chunk."""
     from lekiwi_control.servo.tuner import Param, start_tuner  # noqa: PLC0415
 
     pc = provider._loaded[0].config  # noqa: SLF001
@@ -200,7 +207,8 @@ def open_tuner(smol: Any, provider: Any, port: Any) -> None:
                 f"starved ticks this run: {run.starved}")
 
     def fps(v: float) -> None:
-        smol.fps, port.dt = float(v), 1.0 / v  # one queued action per control tick
+        smol.fps = float(v)
+        get_port().dt = 1.0 / v  # one queued action per control tick
 
     start_tuner([
         Param("rtc.execution_horizon", 1, 50, 1, lambda: smol.rtc_horizon,
@@ -242,6 +250,8 @@ async def arm_robot(rt: Runtime, backend: Any, yes: bool) -> tuple[Any, Any] | N
     provider = rt._vla_provider()  # noqa: SLF001
     print("loading the VLA ...")
     await asyncio.to_thread(provider.ensure_loaded)
+    if hasattr(provider, "prepare"):  # build the RTC engine now (~2.5 s), not at the first grab
+        await asyncio.to_thread(provider.prepare)
     if not yes:
         ans = await asyncio.to_thread(input, "The robot will MOVE. Clear the area, hand on the stop. Type ARM: ")
         if ans.strip() != "ARM":
@@ -258,6 +268,8 @@ async def arm_robot(rt: Runtime, backend: Any, yes: bool) -> tuple[Any, Any] | N
 
 async def main(a: argparse.Namespace) -> int:
     cfg = load_servo_config(a.servo)
+    if a.carry_pan is not None:
+        cfg.carry_pan_deg = a.carry_pan
     rt = Runtime(load_config(a.config, overrides=overrides(cfg, a)))
     log = RunLog(ROOT / cfg.log_dir / time.strftime("%Y%m%d_%H%M%S"))
     rec: Recorder | None = None
@@ -307,18 +319,50 @@ async def main(a: argparse.Namespace) -> int:
 
             judge = ClaudeJudge(a.judge, a.judge_usd, lambda m: log.event("judge_log", msg=m))
             cfg.push_watch_s = 0.0  # the judge looks after the VLA instead
+        cur = {"port": port}
         if a.gui:
-            open_tuner(rt.config.script.smolvla, provider, port)
-        mission = ServoMission(port, Eyes(port, detector, cfg, log), settings, cfg,
-                               confirm=confirm if a.step else None, time_limit_s=a.time_limit, judge=judge)
-        if a.dashboard is not None:
-            from lekiwi_control.servo.dashboard import Dashboard  # noqa: PLC0415
+            open_tuner(rt.config.script.smolvla, provider, lambda: cur["port"])
+        dash = None
+        out: dict[str, Any] = {}
+        for rnd in range(1, 10_000):
+            # every round: fresh map, stats and odometry origin; the VLA checkpoint, its engine (context reset at every
+            # VLA run), the detector, dashboard and recording stay loaded
+            mission = ServoMission(port, Eyes(port, detector, cfg, log), settings, cfg,
+                                   confirm=confirm if a.step else None, time_limit_s=a.time_limit, judge=judge)
+            if a.dashboard is not None:
+                if dash is None:
+                    from lekiwi_control.servo.dashboard import Dashboard  # noqa: PLC0415
 
-            dash = Dashboard(mission, provider, cfg.yolo.frames_bgr)
-            print(f"dashboard: http://localhost:{dash.start(a.dashboard)}")
-        out = await mission.run()
-        print(f"mission end: {out}" + (f", Claude judge ~${judge.spent:.3f}" if judge else ""))
-        return 0 if out["end"] in ("field_empty", "time_limit") else 1
+                    dash = Dashboard(mission, provider, cfg.yolo.frames_bgr)
+                    print(f"dashboard: http://localhost:{dash.start(a.dashboard)}")
+                else:
+                    dash.m = mission
+            log.event("round", n=rnd)
+            out = await mission.run()
+            print(f"round {rnd} end: {out}" + (f", Claude judge ~${judge.spent:.3f}" if judge else ""))
+            await rt.robot_disarm("round end")
+            if a.yes:
+                break
+            ans = await asyncio.to_thread(
+                input, f"Round {rnd} done, robot disarmed (model stays loaded). Reset the field, put the robot at the "
+                       "arena centre, then type ARM for the next round (anything else quits): ")
+            if ans.strip() != "ARM":
+                break
+            reason = backend.arm_reason()
+            if reason:
+                print(f"cannot arm: {reason} (restart the host on the Pi?)")
+                break
+            rt.robot_arm()  # odometry origin = where the robot stands now
+            port = rt._live_port(lambda: "servo-mission")  # noqa: SLF001
+            if port is None:
+                print("no live port (not armed?)")
+                break
+            port.dt = 1.0 / rt.config.script.smolvla.fps
+            await port.refresh()
+            cur["port"] = port
+            if rec is not None:
+                rec.port = port
+        return 0 if out.get("end") in ("field_empty", "time_limit") else 1
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("\nstopping")
         return 130

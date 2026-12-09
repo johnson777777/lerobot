@@ -78,11 +78,29 @@ class SmolVlaProvider:
     def make(self, kind: str, instruction: str, params: dict[str, Any]) -> NativeRtcRun:
         self.ensure_loaded()
         assert self._loaded is not None
-        if self.current is not None:
-            self.current.close()  # one engine at a time
+        cur = self.current
+        if cur is not None and cur.reusable(self.cfg):
+            cur.restart(instruction)  # same engine: policy, processors and action queue reset, new task
+            return cur
+        if cur is not None:
+            cur.shutdown()  # one engine at a time
         policy, pre, post = self._loaded
         self.current = NativeRtcRun(policy, pre, post, instruction, self.observe, self.cfg)
         return self.current  # the tuning panel reads its latency / starvation
+
+    def prepare(self) -> None:
+        """Build the RTC engine ahead of the first run (blocking ~2.5 s: call from a worker thread). The engine takes
+        its camera shapes from this observation: without both frames, leave it to the first run."""
+        obs = self.observe()
+        if not all(obs.get(c) is not None for c in ("front", "wrist")):
+            log.warning("VLA warm-up skipped: no front/wrist frame yet")
+            return
+        self.make("pick", "warm up", {}).close()
+
+    def shutdown(self) -> None:
+        if self.current is not None:
+            self.current.shutdown()
+            self.current = None
 
     def release(self, station: str) -> dict[str, Any]:
         return {}  # real robot / no ground truth: the skill only opens the gripper
@@ -102,8 +120,13 @@ class _EngineRobot:
 
 
 class NativeRtcRun:
-    """One VLA run on lerobot's RTC engine, as lerobot-rollout --inference.type=rtc: every step() publishes the
-    newest observation and dispatches the next queued action unchanged (none while the queue is empty)."""
+    """VLA runs on lerobot's RTC engine, as lerobot-rollout --inference.type=rtc: every step() publishes the
+    newest observation and dispatches the next queued action unchanged (none while the queue is empty).
+
+    Building the engine takes ~2.5 s on the Thor (blocking the event loop), so one engine serves every run:
+    close() only pauses it, and restart() clears the episode state (policy + processors + action queue, the
+    in-flight chunk is discarded) and sets the new task. A changed RTC setting (tuning panel) or a failed engine
+    makes the provider build a new one."""
 
     mock = False
     name = "lerobot-rtc"
@@ -132,10 +155,29 @@ class NativeRtcRun:
             ordered_action_keys=list(STATE_NAMES), task=task, fps=cfg.fps, device=policy.config.device)
         self.engine.latency.configure(3600.0)
         self.interp = ActionInterpolator(multiplier=1)
+        self.settings = self._settings(cfg)
+        self.task = task
         self.engine.reset()
         self.engine.start()
         self.engine.resume()
         self.starved = 0  # ticks with no action to send (the queue ran empty; also while the first chunk computes)
+
+    @staticmethod
+    def _settings(cfg: Any) -> tuple[Any, ...]:
+        return (cfg.rtc_horizon, cfg.max_guidance_weight, cfg.queue_threshold, cfg.fps)
+
+    def reusable(self, cfg: Any) -> bool:
+        return not self.engine.failed and self.settings == self._settings(cfg)
+
+    def restart(self, task: str) -> None:
+        """New run on the same engine: nothing from the last run is kept (actions, chunk, policy state)."""
+        self.engine.pause()  # already paused by close(); idempotent
+        self.engine.reset()
+        self.engine.set_task(task)
+        self.task = task
+        self.interp.reset()
+        self.starved = 0
+        self.engine.resume()
 
     @property
     def latencies(self) -> list[float]:
@@ -158,4 +200,9 @@ class NativeRtcRun:
         return {k: float(a[i]) for i, k in enumerate(STATE_NAMES) if k in ARM_KEYS}
 
     def close(self) -> None:
+        """End of a run: stop producing actions, keep the engine (and its thread) for the next run."""
+        self.engine.pause()
+        self.engine.reset()
+
+    def shutdown(self) -> None:
         self.engine.stop()

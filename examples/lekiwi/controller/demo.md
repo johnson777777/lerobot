@@ -68,6 +68,22 @@ python scripts/run_servo.py --arm --time-limit 1200 --policy /home/nvidia/.cache
 - Logs, annotated looks and mp4s: `logs/servo/<time>/`. Detections on a recording:
   `python scripts/overlay_servo.py logs/servo/<time>/video`.
 
+## Rounds (keep the model loaded)
+
+When a round ends (field empty, time limit, or a stop), the robot disarms and the program asks for the next round.
+Reset the field, put the robot at the arena centre, type `ARM`: a fresh round starts in seconds (new map, stats and
+odometry origin; checkpoint, VLA engine, detector, dashboard and recording stay loaded). Anything else quits, and the
+next start loads the checkpoint again (~3 min). `--time-limit` is per round.
+
+The VLA engine is built once at start-up and reused: every grab / place resets the policy, its processors and the
+action queue and sets the new task (start ~0 s instead of ~2.5 s).
+
+## Carry pose
+
+After a grab the arm turns `shoulder_pan` by `--carry-pan` degrees (default 30, `carry_pan_deg` in
+`servo/config.py`; negative = the other side, 0 = off) while driving to the box, so the held item does not block the
+front camera, and swings back to home before the place. First run with `--step` to check the side and clearance.
+
 ## What can end the run
 
 | Cause | When | What to do |

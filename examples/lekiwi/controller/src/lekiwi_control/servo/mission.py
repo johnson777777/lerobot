@@ -122,8 +122,17 @@ class ServoMission:
         if self.confirm:
             await self.confirm(what)
 
-    async def _pose(self, gripper: str = "pose") -> None:
-        await ArmPoseSkill(self.settings).run(self._ctx("arm_pose"), {"pose": "home", "gripper": gripper})
+    async def _pose(self, gripper: str = "pose", pose: str = "home") -> None:
+        await ArmPoseSkill(self.settings).run(self._ctx("arm_pose"), {"pose": pose, "gripper": gripper})
+
+    async def _carry_pose(self) -> None:
+        """Arm swung to the side (script.poses carry), gripper closed: the held item out of the front camera."""
+        script = self.settings.script
+        if self.cfg.carry_pan_deg and script is not None and "carry" in script.poses:
+            await self._pose(gripper="close", pose="carry")
+            self.log.event("carry_pose", pan_deg=self.cfg.carry_pan_deg)
+        else:
+            await self._pose(gripper="close")
 
     def _time_left(self) -> float:
         return self.limit - (self.clock() - self.t0)
@@ -468,8 +477,9 @@ class ServoMission:
     async def deliver(self, target: Any, cat: str) -> None:
         cfg = self.cfg
         label = cfg.container_for(cat)
-        # gripper fully closed while carrying (real runs 2026-12-07, 61c565a11: items slipped with "hold")
-        await self._pose(gripper="close")
+        # gripper fully closed while carrying (real runs 2026-12-07, 61c565a11: items slipped with "hold"); arm swung
+        # to the side so the held item does not hide the box from the front camera
+        await self._carry_pose()
         await drive(self.port, -cfg.backoff_m, self.port.cfg.back_speed_m_s)
         res: dict[str, Any] = {"status": "not_found"}
         for attempt in (1, 2):
@@ -480,6 +490,8 @@ class ServoMission:
             if res["status"] in ("at_goal", "max_iters"):
                 break
             await self._centre()  # box not found / lost: look again from the centre
+        if self.cfg.carry_pan_deg:
+            await self._pose(gripper="close")  # swing back: the wrist check and the VLA place start from home
         grip = float(self.port.arm_state().get(GRIPPER, 0.0))
         if grip <= min(g.holding_min for g in cfg.goals.values()):
             self.log.event("dropped", gripper=round(grip, 1))  # lost on the way: nothing to place
