@@ -121,56 +121,189 @@ class Dashboard:
 
 
 PAGE = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LeKiwi servo</title>
 <style>
-:root{color-scheme:dark;--bg:#111418;--panel:#1a1f25;--line:#2b323b;--text:#e6e8eb;--dim:#8b949e;--ok:#3fb950;
---bad:#f85149;--warn:#d29922;--acc:#58a6ff}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,sans-serif}
-header{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline;padding:10px 16px;border-bottom:1px solid var(--line)}
-header b{font-size:18px}.kv{color:var(--dim)}.kv span{color:var(--text);font-variant-numeric:tabular-nums}
-#phase{color:var(--acc);font-weight:600}#conn.bad{color:var(--bad)}
-main{display:grid;grid-template-columns:1fr 1fr 340px;gap:12px;padding:12px 16px}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px;min-width:0}
-.panel h2{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
-img{width:100%;max-height:28vh;object-fit:contain;display:block;border-radius:4px;background:#000}
-#look{grid-column:1/3}#side{grid-column:3;grid-row:1/4;display:flex;flex-direction:column;gap:12px}
-#stats{display:grid;grid-template-columns:1fr auto;gap:2px 10px;font-variant-numeric:tabular-nums}
-#stats span:nth-child(odd){color:var(--dim)}
-#events{list-style:none;margin:0;padding:0;max-height:52vh;overflow:auto;font:12px/1.35 ui-monospace,monospace}
-#events li{padding:4px 0;border-bottom:1px solid var(--line);word-break:break-word;font:13px/1.4 system-ui,sans-serif}
-#events .t{color:var(--dim);font:11px ui-monospace,monospace;margin-right:6px}
-#events .k{font-weight:600}.k.phase{color:var(--acc)}.k.judge{color:#d2a8ff}.k.bad{color:var(--bad)}.k.good{color:var(--ok)}
-#judge{font-size:13px}#judge .r{color:var(--dim)}
-svg{width:100%;height:auto;background:#0d1014;border-radius:4px}
-@media (max-width:1100px){main{grid-template-columns:1fr}#look,#side{grid-column:auto;grid-row:auto}}
+:root{color-scheme:dark;--bg:#0b0e12;--panel:#141a21;--panel2:#1a2129;--line:#252e38;--text:#e8ecf1;--dim:#8a96a3;
+--ok:#3fb950;--bad:#f85149;--warn:#e3b341;--acc:#58a6ff;--vla:#c297ff;--scale:1;--side:400px;--gap:10px}
+html{font-size:calc(14px*var(--scale))}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--text);
+ font:1rem/1.4 system-ui,"Noto Sans CJK TC","Noto Sans TC",sans-serif;overflow:hidden}
+body.stacked{height:auto;overflow:auto}
+button,select,input{font:inherit;color:inherit}
+/* header */
+header{display:flex;align-items:center;gap:.6rem;padding:.5rem .8rem;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+.brand{font-weight:700;font-size:1.15rem;letter-spacing:.02em;white-space:nowrap}
+.brand small{color:var(--dim);font-weight:500;font-size:.75rem;margin-left:.3rem}
+#phase{font-weight:650;font-size:1.15rem;padding:.25rem .75rem;border-radius:999px;background:#1d2a3a;color:var(--acc);
+ max-width:34vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#phase.vla{background:#2a1f3d;color:var(--vla)}#phase.bad{background:#3a1d1d;color:var(--bad)}#phase.end{background:#1d3324;color:var(--ok)}
+.kpis{display:flex;gap:.4rem;flex-wrap:wrap;flex:1}
+.kpi{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.15rem .6rem;min-width:4.6rem}
+.kpi .l{display:block;font-size:.68rem;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
+.kpi .v{font-size:1.05rem;font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar{height:3px;background:var(--line);border-radius:2px;margin-top:2px}.bar i{display:block;height:100%;background:var(--acc);border-radius:2px}
+#conn{display:flex;align-items:center;gap:.35rem;color:var(--dim);font-size:.85rem;white-space:nowrap}
+#conn::before{content:"";width:.6rem;height:.6rem;border-radius:50%;background:var(--ok);box-shadow:0 0 6px var(--ok)}
+#conn.bad::before{background:var(--bad);box-shadow:0 0 6px var(--bad)}#conn.bad{color:var(--bad)}
+.btn{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:.25rem .6rem;cursor:pointer}
+.btn:hover{border-color:var(--acc)}
+/* main layout */
+main{flex:1;min-height:0;display:grid;grid-template-columns:1fr var(--side);gap:var(--gap);padding:var(--gap)}
+main.noside{grid-template-columns:1fr}
+#stage{display:flex;flex-direction:column;gap:var(--gap);min-width:0;min-height:0}
+.row{display:flex;gap:var(--gap);min-height:0}
+.row>.panel{flex:1;min-width:0}
+#side{display:flex;flex-direction:column;gap:var(--gap);min-height:0;min-width:0}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.5rem;display:flex;flex-direction:column;min-height:0;min-width:0}
+.panel h2{margin:0 0 .4rem;font-size:.72rem;font-weight:650;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;
+ display:flex;justify-content:space-between;gap:.5rem}
+.panel h2 em{font-style:normal;text-transform:none;letter-spacing:0;color:var(--dim)}
+.media{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000;border-radius:6px;overflow:hidden}
+.media img{width:100%;height:100%;object-fit:contain;display:block}
+.hidden{display:none!important}
+body.stacked main{grid-template-columns:1fr}body.stacked .row{height:45vh}body.stacked #side>.panel{min-height:30vh}
+/* map */
+#mapp{flex:0 0 auto}#mapp .media{background:#080b0e;aspect-ratio:1/1;flex:none}
+#map{width:100%;height:100%}
+.legend{display:flex;gap:.7rem;flex-wrap:wrap;font-size:.75rem;color:var(--dim);margin-top:.35rem}
+.legend i{display:inline-block;width:.6rem;height:.6rem;border-radius:50%;margin-right:.25rem;vertical-align:middle}
+/* claude */
+#judge .verdict{font-size:1.15rem;font-weight:650}#judge .q{color:var(--dim);font-size:.8rem}
+#judge .reason{color:#c9d1d9;font-size:.9rem;margin-top:.2rem}#judge.good .verdict{color:var(--ok)}#judge.bad .verdict{color:var(--bad)}
+/* stats */
+#stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(5.5rem,1fr));gap:.35rem}
+#stats div{background:var(--panel2);border-radius:6px;padding:.2rem .45rem}
+#stats span{display:block;font-size:.65rem;color:var(--dim);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#stats b{font-size:1.05rem;font-variant-numeric:tabular-nums}
+/* events */
+#evp{flex:1}
+#events{list-style:none;margin:0;padding:0;overflow:auto;flex:1;min-height:0}
+#events li{padding:.3rem .45rem;border-left:3px solid transparent;border-bottom:1px solid var(--line);font-size:.9rem;word-break:break-word}
+#events .t{color:var(--dim);font:.72rem ui-monospace,monospace;margin-right:.4rem}
+#events li.phase{border-left-color:var(--acc)}#events li.phase .k{color:var(--acc);font-weight:600}
+#events li.judge{border-left-color:var(--vla)}#events li.judge .k{color:var(--vla)}
+#events li.bad{border-left-color:var(--bad);background:#22151633}#events li.bad .k{color:#ff8a84}
+#events li.good{border-left-color:var(--ok)}#events li.good .k{color:#7ee08a}
+/* settings */
+#settings{position:fixed;top:3.4rem;right:.8rem;z-index:10;width:21rem;max-height:calc(100vh - 4rem);overflow:auto;background:var(--panel);
+ border:1px solid var(--line);border-radius:12px;padding:.8rem;box-shadow:0 12px 40px #000a}
+#settings h3{margin:.1rem 0 .6rem;font-size:1rem}
+#settings label{display:flex;justify-content:space-between;align-items:center;gap:.6rem;margin:.45rem 0;font-size:.9rem}
+#settings input[type=range]{flex:1;max-width:10rem}
+#settings .grid{display:grid;grid-template-columns:1fr 1fr;gap:.1rem .6rem}
+#settings .grid label{justify-content:flex-start;margin:.2rem 0}
+#settings .keys{color:var(--dim);font-size:.78rem;margin-top:.6rem}
+#settings select{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:.15rem .3rem}
 </style></head><body>
-<header><b>LeKiwi servo</b>
-<span id="phase">-</span>
-<span class="kv">elapsed <span id="elapsed">-</span></span>
-<span class="kv">sorted <span id="sorted">-</span></span>
-<span class="kv">gripper <span id="gripper">-</span></span>
-<span class="kv">VLA <span id="vla">-</span></span>
-<span class="kv">Claude <span id="usd">-</span></span>
-<span class="kv" id="conn">live</span></header>
-<main>
-<section class="panel"><h2>Front (live)</h2><img id="front" alt="front camera"></section>
-<section class="panel"><h2>Wrist (live)</h2><img id="wrist" alt="wrist camera"></section>
-<section class="panel" id="look"><h2>Last look: detections</h2><img id="lookimg" alt="last look with detections"></section>
-<div id="side">
-<section class="panel"><h2>Map (odometry, start = centre)</h2><svg id="map" viewBox="-130 -130 260 260"></svg></section>
-<section class="panel"><h2>Stats</h2><div id="stats"></div></section>
-<section class="panel"><h2>Claude</h2><div id="judge">-</div></section>
-<section class="panel"><h2>Events</h2><ul id="events"></ul></section>
-</div></main>
+<header>
+ <div class="brand">LeKiwi servo<small>v1.2</small></div>
+ <div id="phase">-</div>
+ <div class="kpis" id="kpis">
+  <div class="kpi"><span class="l">elapsed</span><span class="v" id="elapsed">-</span></div>
+  <div class="kpi"><span class="l">sorted</span><span class="v" id="sorted">-</span></div>
+  <div class="kpi"><span class="l">grab</span><span class="v" id="grab">-</span></div>
+  <div class="kpi"><span class="l">place</span><span class="v" id="place">-</span></div>
+  <div class="kpi"><span class="l">gripper</span><span class="v" id="gripper">-</span><div class="bar"><i id="gbar" style="width:0"></i></div></div>
+  <div class="kpi"><span class="l">VLA</span><span class="v" id="vla">-</span></div>
+  <div class="kpi"><span class="l">Claude</span><span class="v" id="usd">-</span></div>
+ </div>
+ <div id="conn">live</div>
+ <button class="btn" id="fsbtn" title="Fullscreen (F)">⛶</button>
+ <button class="btn" id="setbtn" title="Layout settings (S)">⚙</button>
+</header>
+<main id="main">
+ <div id="stage"></div>
+ <div id="side">
+  <section class="panel" id="mapp" data-p="map"><h2>Map <em>odometry, start = centre</em></h2>
+   <div class="media"><svg id="map" viewBox="-130 -130 260 260"></svg></div>
+   <div class="legend"><span><i style="background:#ff4fd8"></i>markers</span><span><i style="background:#ffb000"></i>screws</span>
+    <span><i style="background:#3fb0ff"></i>tools</span><span><i style="background:#3fb950"></i>robot</span><span>□ box</span><span>○ done</span></div></section>
+  <section class="panel" id="judgep" data-p="claude"><h2>Claude</h2><div id="judge">-</div></section>
+  <section class="panel" id="statsp" data-p="stats"><h2>Stats</h2><div id="stats"></div></section>
+  <section class="panel" id="evp" data-p="events"><h2>Events</h2><ul id="events"></ul></section>
+ </div>
+</main>
+<div id="pool" class="hidden">
+ <section class="panel" id="frontp" data-p="front"><h2>Front <em>live</em></h2><div class="media"><img id="front" alt="front camera"></div></section>
+ <section class="panel" id="wristp" data-p="wrist"><h2>Wrist <em>live</em></h2><div class="media"><img id="wrist" alt="wrist camera"></div></section>
+ <section class="panel" id="lookp" data-p="look"><h2>Last look <em>detections</em></h2><div class="media"><img id="lookimg" alt="last look with detections"></div></section>
+</div>
+<div id="settings" class="hidden">
+ <h3>Layout</h3>
+ <label>Preset <select id="s_layout">
+  <option value="balanced">Balanced: cameras top, look below</option>
+  <option value="front">Front camera big</option>
+  <option value="look">Last look big</option>
+  <option value="cams">Cameras only, side by side</option>
+  <option value="stacked">Stacked (scroll, small screens)</option></select></label>
+ <label>Text size <input type="range" id="s_scale" min="0.7" max="2.2" step="0.05"><span id="v_scale"></span></label>
+ <label>Sidebar width <input type="range" id="s_side" min="220" max="900" step="10"><span id="v_side"></span></label>
+ <label>Top row height <input type="range" id="s_split" min="25" max="80" step="1"><span id="v_split"></span></label>
+ <label>Map size <input type="range" id="s_mapH" min="15" max="70" step="1"><span id="v_mapH"></span></label>
+ <label>Spacing <input type="range" id="s_gap" min="2" max="24" step="1"><span id="v_gap"></span></label>
+ <h3>Panels</h3>
+ <div class="grid" id="s_panels"></div>
+ <div style="display:flex;gap:.5rem;margin-top:.7rem"><button class="btn" id="s_reset">Reset</button><button class="btn" id="s_close">Close</button></div>
+ <div class="keys">Keys: S settings · F fullscreen · + / − text size · 1–5 presets · H hide header numbers. Saved in this browser.</div>
+</div>
 <script>
 const $=id=>document.getElementById(id);
+/* ---------- layout settings ---------- */
+const PANELS={front:"Front camera",wrist:"Wrist camera",look:"Last look",map:"Map",claude:"Claude",stats:"Stats",events:"Events",kpis:"Header numbers"};
+const DEF={layout:"balanced",scale:1.1,side:420,split:58,gap:10,mapH:34,show:Object.fromEntries(Object.keys(PANELS).map(k=>[k,true]))};
+let S;try{S=Object.assign({},DEF,JSON.parse(localStorage.getItem("servoDash")||"{}"));S.show=Object.assign({},DEF.show,S.show||{})}catch(e){S=structuredClone(DEF)}
+const save=()=>localStorage.setItem("servoDash",JSON.stringify(S));
+const LAYOUTS={balanced:[["front","wrist"],["look"]],front:[["front"],["wrist","look"]],look:[["look"],["front","wrist"]],
+ cams:[["front","wrist"]],stacked:[["front"],["wrist"],["look"]]};
+function apply(){
+ const r=document.documentElement.style;r.setProperty("--scale",S.scale);r.setProperty("--side",S.side+"px");r.setProperty("--gap",S.gap+"px");
+ document.body.classList.toggle("stacked",S.layout==="stacked");
+ const stage=$("stage"),pool=$("pool");
+ for(const p of ["frontp","wristp","lookp"])pool.appendChild($(p));
+ stage.innerHTML="";
+ const rows=LAYOUTS[S.layout].map(r=>r.filter(k=>S.show[k])).filter(r=>r.length);
+ rows.forEach((r,i)=>{const d=document.createElement("div");d.className="row";
+  d.style.flex=rows.length===1?"1":(i===0?S.split:(100-S.split)/(rows.length-1))+" 1 0";
+  for(const k of r)d.appendChild($(k+"p"));stage.appendChild(d)});
+ stage.classList.toggle("hidden",!rows.length);
+ for(const k of ["map","claude","stats","events"])document.querySelector(`[data-p="${k}"]`).classList.toggle("hidden",!S.show[k]);
+ const side=["map","claude","stats","events"].some(k=>S.show[k]);
+ $("side").classList.toggle("hidden",!side);$("main").classList.toggle("noside",!side);
+ if(!rows.length&&side)$("main").style.gridTemplateColumns="1fr";else $("main").style.gridTemplateColumns="";
+ $("kpis").classList.toggle("hidden",!S.show.kpis);
+ $("s_layout").value=S.layout;
+ for(const[k,f]of[["scale",v=>Math.round(v*100)+"%"],["side",v=>v+" px"],["split",v=>v+"%"],["gap",v=>v+" px"],["mapH",v=>v+"%"]]){$("s_"+k).value=S[k];$("v_"+k).textContent=f(S[k])}
+ for(const k in PANELS)$("c_"+k).checked=S.show[k];
+ fitMap()}
+function fitMap(){/* keep the map square but never taller than ~45% of the sidebar */
+ const m=document.querySelector("#mapp .media");if(!m)return;const h=$("side").clientHeight;m.style.maxHeight=Math.max(120,h*S.mapH/100)+"px";
+ m.style.maxWidth=m.style.maxHeight;m.style.margin="0 auto";m.style.width="100%"}
+$("s_panels").innerHTML=Object.entries(PANELS).map(([k,n])=>`<label><input type="checkbox" id="c_${k}"> ${n}</label>`).join("");
+for(const k in PANELS)$("c_"+k).onchange=e=>{S.show[k]=e.target.checked;save();apply()};
+$("s_layout").onchange=e=>{S.layout=e.target.value;save();apply()};
+for(const k of ["scale","side","split","gap","mapH"])$("s_"+k).oninput=e=>{S[k]=+e.target.value;save();apply()};
+$("s_reset").onclick=()=>{S=structuredClone(DEF);save();apply()};
+const toggleSet=()=>$("settings").classList.toggle("hidden");
+$("setbtn").onclick=toggleSet;$("s_close").onclick=toggleSet;
+const fs=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
+$("fsbtn").onclick=fs;
+addEventListener("keydown",e=>{if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT")return;const k=e.key;
+ if(k==="s"||k==="S")toggleSet();else if(k==="f"||k==="F")fs();else if(k==="h"||k==="H"){S.show.kpis=!S.show.kpis;save();apply()}
+ else if(k==="+"||k==="="){S.scale=Math.min(2.2,+(S.scale+.05).toFixed(2));save();apply()}
+ else if(k==="-"||k==="_"){S.scale=Math.max(.7,+(S.scale-.05).toFixed(2));save();apply()}
+ else if(k==="Escape")$("settings").classList.add("hidden");
+ else{const L=Object.keys(LAYOUTS)[+k-1];if(L){S.layout=L;save();apply()}}});
+addEventListener("resize",fitMap);
+apply();
+/* ---------- data ---------- */
 const COL={markers:"#ff4fd8",screws:"#ffb000",tools:"#3fb0ff"};
-const BAD=new Set(["item_failed","abort","place_outside","item_error","dropped","box_not_found","grab_pushed"]);
+const BAD=new Set(["item_failed","abort","place_outside","item_error","dropped","box_not_found","grab_pushed","place_vla_failed","centre_failed"]);
 const GOOD=new Set(["place_result","grab_result","place_wrist"]);
-function reload(img,src){if(img.dataset.busy)return;img.dataset.busy=1;const n=new Image();
+function reload(img,src){if(img.dataset.busy||img.offsetParent===null)return;img.dataset.busy=1;const n=new Image();
  n.onload=()=>{img.src=n.src;delete img.dataset.busy};n.onerror=()=>{delete img.dataset.busy};n.src=src+"?t="+Date.now()}
-function esc(s){return String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"})[c])}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c])}
 function brief(e){const o={...e};delete o.t;delete o.kind;return JSON.stringify(o)}
 const CAT={markers:"marker",screws:"螺絲",tools:"工具"};const c=x=>CAT[x]||x;
 const m=x=>x==null?"?":(+x).toFixed(2)+" m";const Q={after_grab:"夾到了嗎",after_place:"放進箱子了嗎",field_left:"場上還有東西嗎"};
@@ -202,25 +335,37 @@ function describe(e){switch(e.kind){
  case "mission_end":return `任務結束（${e.end}）：放進箱子 ${e.sorted}，夾 ${e.grab_ok}/${e.grab_attempts}，${e.elapsed_s} s`;
  default:return e.kind+" "+brief(e)}}
 function drawMap(s){const sc=100/s.map.max_m,P=xy=>[-xy[1]*sc,-xy[0]*sc];let h="";
- h+=`<circle r="${100}" fill="none" stroke="#2b323b" stroke-dasharray="4 4"/>`;
- h+=`<path d="M-6 0H6M0 -6V6" stroke="#8b949e"/>`;
- for(const b of s.map.boxes){const[x,y]=P(b.xy);h+=`<rect x="${x-7}" y="${y-7}" width="14" height="14" fill="none" stroke="#e6e8eb"><title>${esc(b.label)}</title></rect>`}
+ for(const r of [25,50,75])h+=`<circle r="${r}" fill="none" stroke="#1a2129"/>`;
+ h+=`<circle r="100" fill="none" stroke="#33404d" stroke-dasharray="4 4"/>`;
+ h+=`<path d="M-120 0H120M0 -120V120" stroke="#161d24"/><path d="M-6 0H6M0 -6V6" stroke="#8a96a3"/>`;
+ for(const b of s.map.boxes){const[x,y]=P(b.xy);h+=`<rect x="${x-8}" y="${y-8}" width="16" height="16" rx="2" fill="#ffffff10" stroke="#e8ecf1"><title>${esc(b.label)}</title></rect>`+
+  `<text x="${x}" y="${y+18}" fill="#8a96a3" font-size="8" text-anchor="middle">${esc(b.label)}</text>`}
  for(const it of s.map.items){const[x,y]=P(it.xy),c=COL[it.category]||"#ccc";
-  h+=`<circle cx="${x}" cy="${y}" r="5" fill="${it.done?"none":c}" stroke="${c}" stroke-width="2" ${it.pinned?'stroke-dasharray="2 2"':""}><title>${esc(it.label)} fails ${it.failures}${it.done?" (done)":""}</title></circle>`}
+  h+=`<circle cx="${x}" cy="${y}" r="5.5" fill="${it.done?"none":c}" stroke="${c}" stroke-width="2" ${it.pinned?'stroke-dasharray="2 2"':""}><title>${esc(it.label)} fails ${it.failures}${it.done?" (done)":""}</title></circle>`;
+  if(it.failures&&!it.done)h+=`<text x="${x+7}" y="${y-5}" fill="#f85149" font-size="8">×${it.failures}</text>`}
  const[rx,ry]=P(s.pose),a=s.pose[2]*Math.PI/180,f=[-Math.sin(a),-Math.cos(a)],l=[-Math.cos(a),Math.sin(a)];
  const pt=(d,w)=>`${rx+f[0]*d+l[0]*w},${ry+f[1]*d+l[1]*w}`;
- h+=`<polygon points="${pt(12,0)} ${pt(-7,7)} ${pt(-7,-7)}" fill="#3fb950"/>`;$("map").innerHTML=h}
-async function poll(){try{const s=await (await fetch("/state.json",{cache:"no-store"})).json();
- $("conn").textContent="live";$("conn").className="kv";
- $("phase").textContent=s.phase;$("elapsed").textContent=s.elapsed_s==null?"-":s.elapsed_s+" s";
- $("sorted").textContent=s.stats.sorted;$("gripper").textContent=s.gripper;
- $("vla").textContent=s.vla.latency_ms==null?"idle":`${s.vla.latency_ms} ms, starved ${s.vla.starved}`;
+ h+=`<polygon points="${pt(13,0)} ${pt(-8,8)} ${pt(-8,-8)}" fill="#3fb950" stroke="#0b0e12"/>`;$("map").innerHTML=h}
+const mmss=s=>s==null?"-":`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
+async function poll(){try{const s=await (await fetch("/state.json",{cache:"no-store"})).json();const st=s.stats||{};
+ $("conn").textContent="live";$("conn").className="";
+ const ph=$("phase");ph.textContent=s.phase;ph.title=s.phase;
+ const last=s.events[0]||{};ph.className=/VLA/.test(s.phase)?"vla":last.kind==="abort"?"bad":last.kind==="mission_end"?"end":"";
+ $("elapsed").textContent=mmss(s.elapsed_s);$("sorted").textContent=st.sorted??"-";
+ $("grab").textContent=st.grab_attempts!=null?`${st.grab_ok}/${st.grab_attempts}`:"-";
+ $("place").textContent=st.place_attempts!=null?`${st.place_ok}/${st.place_attempts}`:"-";
+ $("gripper").textContent=s.gripper;$("gbar").style.width=Math.max(0,Math.min(100,s.gripper))+"%";
+ $("vla").textContent=s.vla.latency_ms==null?"idle":`${s.vla.latency_ms} ms`;$("vla").title=s.vla.starved==null?"":`starved ticks ${s.vla.starved}`;
  $("usd").textContent=s.judge_usd==null?"off":"$"+s.judge_usd.toFixed(4);
- $("stats").innerHTML=Object.entries(s.stats).map(([k,v])=>`<span>${esc(k)}</span><span>${esc(v)}</span>`).join("");
- const j=s.judge;$("judge").innerHTML=j?`<b>${esc(j.ask||"")}</b> ${esc(j.result||j.holding||j.object||j.error||"")} <span class="r">(${j.s} s)</span><br><span class="r">${esc(j.reason||"")}</span>`:"-";
- $("events").innerHTML=s.events.map(e=>{const c=e.kind==="phase"?"phase":e.kind==="judge"?"judge":BAD.has(e.kind)||e.ok===false?"bad":GOOD.has(e.kind)?"good":"";
-  return `<li title="${esc(e.kind+" "+brief(e))}"><span class="t">${new Date(e.t*1000).toLocaleTimeString()}</span><span class="k ${c}">${esc(describe(e))}</span></li>`}).join("");
- drawMap(s)}catch(err){$("conn").textContent="disconnected";$("conn").className="kv bad"}}
+ $("stats").innerHTML=Object.entries(st).map(([k,v])=>`<div><span title="${esc(k)}">${esc(k.replace(/_/g," "))}</span><b>${esc(v)}</b></div>`).join("");
+ const j=s.judge,J=$("judge");
+ if(j){const ans=j.error||j.result||j.holding||j.object||"";const good=!j.error&&(j.result==="in_box"||(j.holding&&j.holding!=="none"));
+  J.className=j.error?"bad":good?"good":"";
+  J.innerHTML=`<div class="q">${esc(Q[j.ask]||j.ask||"")} · ${j.s??"?"} s · ${new Date(j.t*1000).toLocaleTimeString()}</div><div class="verdict">${esc(ans)}</div><div class="reason">${esc(j.reason||"")}</div>`}
+ else{J.className="";J.textContent="-"}
+ $("events").innerHTML=s.events.map(e=>{const c=e.kind==="phase"?"phase":e.kind==="judge"?(e.error?"bad":"judge"):BAD.has(e.kind)||e.ok===false?"bad":GOOD.has(e.kind)?"good":"";
+  return `<li class="${c}" title="${esc(e.kind+" "+brief(e))}"><span class="t">${new Date(e.t*1000).toLocaleTimeString()}</span><span class="k">${esc(describe(e))}</span></li>`}).join("");
+ if(S.show.map)drawMap(s)}catch(err){$("conn").textContent="disconnected";$("conn").className="bad"}}
 setInterval(()=>{reload($("front"),"/live/front.jpg");reload($("wrist"),"/live/wrist.jpg")},150);
 setInterval(()=>reload($("lookimg"),"/look.jpg"),500);setInterval(poll,500);poll();
 </script></body></html>"""

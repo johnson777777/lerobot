@@ -484,6 +484,43 @@ def test_mission_sorts_everything_and_ends_when_the_field_is_empty(continuous: b
     assert "Grab the screw" in vla.calls and "Place the marker in the white bin" in vla.calls
 
 
+def test_mission_carries_with_the_arm_to_the_side_and_places_from_home() -> None:
+    """carry_pan_deg: after the grab the arm turns to the side while the base drives to the box (the held item out of
+    the front camera) and is back at home, gripper closed, when the place VLA starts."""
+    pan = "arm_shoulder_pan.pos"
+    cfg = servo_cfg()
+    world = World([Obj("screw", (0.75, 0.25))], boxes={"green_box": (0.10, -0.95)})
+    port, eyes = make(world, cfg)
+    pans_moving: list[float] = []
+    act = port.act
+
+    async def logged(vx: float, vy: float, wz: float, arm: dict[str, float] | None = None) -> Any:
+        if vx or vy or wz:
+            pans_moving.append(world.arm[pan])
+        return await act(vx, vy, wz, arm)
+
+    port.act = logged
+    vla = FakeVla(world)
+    at_make: list[tuple[str, float]] = []
+    make_run = vla.make
+
+    def recording(kind: str, instruction: str, params: dict[str, Any]) -> Any:
+        at_make.append((kind, world.arm[pan]))
+        return make_run(kind, instruction, params)
+
+    vla.make = recording
+    s = settings(vla)
+    home = dict(COMP_START_POSE)
+    s.script.poses["carry"] = {**home, pan: home[pan] + cfg.carry_pan_deg}
+    m = ServoMission(port, eyes, s, cfg, clock=port.clock, time_limit_s=3000)
+    out = run(m.run())
+    assert out["sorted"] == 1, out
+    assert any(abs(p - (home[pan] + cfg.carry_pan_deg)) < 1.0 for p in pans_moving)  # drove with the arm swung out
+    place = [p for k, p in at_make if k == "place"]
+    assert place and all(abs(p - home[pan]) <= 2.0 for p in place), at_make  # place starts from home
+    assert any(e["kind"] == "carry_pose" for e in m.log.recent)
+
+
 def test_mission_gives_up_on_a_phantom_after_one_approach(monkeypatch: pytest.MonkeyPatch) -> None:
     """Front sees it, the wrist never does (real run 2026-12-09: tripod feet as red_marker): one approach, then skip."""
     import lekiwi_control.servo.mission as mission_mod
